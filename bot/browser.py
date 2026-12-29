@@ -52,6 +52,9 @@ REQUIRED_SELECTOR_KEYS = (
     "btn_raise",
     "raise_input",
     "raise_confirm",
+    "btn_rebuy",
+    "rebuy_confirm",
+    "hero_stack",
 )
 
 # Minimal built-in copy used only if bot/selectors.json is missing or corrupt.
@@ -69,6 +72,9 @@ _BUILTIN_SELECTORS: dict[str, Any] = {
     "btn_raise": "div[tabindex='0']:has(:text-matches(\"^(?:(?:Bet|Raise)(?::|$)|All-In:)\")), [data-testid='btn-raise'], button.btn-raise, button[data-action='raise']",
     "raise_input": "input[inputmode='numeric'], [data-testid='raise-input'], input.raise-input, input[name='raise-amount']",
     "raise_confirm": "[data-testid='raise-confirm'], button.raise-confirm, button[data-action='confirm-raise']",
+    "btn_rebuy": "button:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), div[tabindex='0']:has(:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\")), [role='button']:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), [data-testid='btn-rebuy'], button.btn-rebuy, button[data-action='rebuy']",
+    "rebuy_confirm": "button:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\")), [role='button']:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), [data-testid='rebuy-confirm'], [data-testid='btn-rebuy-confirm'], button.rebuy-confirm, button[data-action='rebuy-confirm']",
+    "hero_stack": "[data-testid='hero-stack'], [data-testid='hero-stack-amount'], [data-testid='hero-seat-block'] [data-testid='seat-stack'], .hero-stack, .hero .stack, [data-stack='hero']",
     "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
     "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",
     "card_attributes": ["data-card", "data-value", "data-cards", "data-rank", "data-suit", "aria-label", "alt", "title", "src"],
@@ -86,6 +92,10 @@ _EXTRACT_JS = r"""
     turn_indicator: null, buttons: {},
     raise_input: {found: false, visible: false, enabled: false, value: ""},
     raise_confirm: {found: false, visible: false, enabled: false, text: ""},
+    hero_stack_text: "", hero_stack: null,
+    rebuy: {found: false, visible: false, enabled: false, text: ""},
+    rebuy_confirm: {found: false, visible: false, enabled: false, text: ""},
+    rebuy_prompt_visible: false, rebuy_available: false,
     visible_buttons: []
   };
   const safeAll = (selector) => {
@@ -198,6 +208,25 @@ _EXTRACT_JS = r"""
     else if (!text && aria !== "") text = aria;
     return {text: text, attr: attr};
   };
+  const parseAmount = (raw) => {
+    if (raw === null || raw === undefined) return null;
+    const s = String(raw).replace(/,/g, "").replace(/\u00a0/g, " ");
+    const m = s.match(/-?\d+(?:\.\d+)?/);
+    if (!m) return null;
+    const n = parseFloat(m[0]);
+    return Number.isFinite(n) ? n : null;
+  };
+  const clickableByText = (regex) => {
+    const els = safeAll('button, [role="button"], div[tabindex="0"], span[tabindex="0"], a');
+    const seen = new Set();
+    for (const el of els) {
+      if (seen.has(el) || !isVisible(el)) continue;
+      seen.add(el);
+      const t = textOf(el) || String(el.value || "").trim();
+      if (t && t.length <= 80 && regex.test(t)) return el;
+    }
+    return null;
+  };
   const leafTexts = (regex, limit) => {
     const hits = [];
     try {
@@ -265,6 +294,47 @@ _EXTRACT_JS = r"""
       else active = visible;
       out.turn_indicator = {found: true, visible: visible, active: !!active, text: text};
     }
+
+    // -- hero stack + bust / rebuy detection ------------------------------
+    let heroStackText = "";
+    let heroStackEl = findFirstVisible(sel.hero_stack);
+    if (heroStackEl) heroStackText = textOf(heroStackEl);
+    if (!heroStackText) {
+      // Gambit's hero-seat-block shows the stack beside the ACTION pill.
+      let root = findFirstVisible("[data-testid='hero-seat-block']");
+      if (!root) root = findFirstVisible(sel.turn_indicator);
+      if (root) {
+        try {
+          for (const node of Array.from(root.querySelectorAll("*"))) {
+            if (node.children && node.children.length > 0) continue;
+            const nt = textOf(node);
+            if (!nt || /^(action|fold|check|call|bet|raise|all-in|waiting)$/i.test(nt)) continue;
+            if (/^-?[$€£]?[ ]*[\d,]+(?:\.\d+)?[ ]*(?:bb|chips)?$/i.test(nt)) { heroStackText = nt; break; }
+          }
+        } catch (e) {}
+      }
+    }
+    const stackValue = parseAmount(heroStackText);
+    out.hero_stack_text = heroStackText.slice(0, 80);
+    out.hero_stack = stackValue;
+
+    const rebuyRe = /(^|[^a-z])(?:re-?buy|top\s+up|add\s+chips|reload|play\s+again|buy\s+in)([^a-z]|$)/i;
+    const rebuyConfirmRe = /^(?:confirm|yes|ok|continue|confirm\s+re-?buy|confirm\s+buy\s+in)\s*$/i;
+    let rebuyEl = findFirstVisible(sel.btn_rebuy);
+    if (!rebuyEl) rebuyEl = clickableByText(rebuyRe);
+    let rebuyConfirmEl = findFirstVisible(sel.rebuy_confirm);
+    if (!rebuyConfirmEl) rebuyConfirmEl = clickableByText(rebuyConfirmRe);
+    if (rebuyEl) {
+      out.rebuy = {found: true, visible: isVisible(rebuyEl), enabled: isEnabled(rebuyEl), text: textOf(rebuyEl)};
+    }
+    if (rebuyConfirmEl) {
+      out.rebuy_confirm = {found: true, visible: isVisible(rebuyConfirmEl), enabled: isEnabled(rebuyConfirmEl), text: textOf(rebuyConfirmEl)};
+    }
+    const promptVisible = !!((out.rebuy.found && out.rebuy.visible) || (out.rebuy_confirm.found && out.rebuy_confirm.visible));
+    const stackZero = stackValue !== null && stackValue === 0;
+    const turnActive = !!(out.turn_indicator && out.turn_indicator.found && out.turn_indicator.visible && out.turn_indicator.active);
+    out.rebuy_prompt_visible = promptVisible;
+    out.rebuy_available = !!((promptVisible || stackZero) && !turnActive);
 
     const actionSelectors = {fold: sel.btn_fold, check: sel.btn_check, call: sel.btn_call, raise: sel.btn_raise};
     for (const key of Object.keys(actionSelectors)) {

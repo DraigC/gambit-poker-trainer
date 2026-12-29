@@ -71,6 +71,19 @@
   .raise-confirm { background: #f59e0b; }
   .hint { color: var(--muted); font-size: 12px; width: min(920px, 100%); margin-top: 14px; word-break: break-word; }
   .hint code { color: #cbd5e1; background: rgba(148,163,184,.12); padding: 2px 6px; border-radius: 5px; }
+  .hero-stack { font-size: 12px; color: #fde68a; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .rebuy-modal {
+    position: fixed; inset: 0; background: rgba(2, 6, 23, .72); display: flex; align-items: center; justify-content: center;
+    z-index: 50; padding: 20px;
+  }
+  .rebuy-dialog {
+    width: min(360px, 100%); background: var(--panel); border: 1px solid #334155; border-radius: 16px;
+    padding: 22px 24px; text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,.65);
+  }
+  .rebuy-dialog h2 { margin: 0 0 6px; color: var(--gold); font-size: 18px; }
+  .rebuy-dialog p { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+  .rebuy-actions { display: flex; gap: 10px; justify-content: center; }
+  .btn-rebuy { background: #34d399; } .btn-rebuy-confirm { background: #fbbf24; }
   [hidden] { display: none !important; }
   @media (max-width: 640px) {
     .table { border-radius: 40px; padding: 22px 14px; border-width: 8px; }
@@ -100,6 +113,7 @@
 
   <div class="seat hero">
     <div class="seat-name">Hero</div>
+    <div class="hero-stack" data-testid="hero-stack" id="hero-stack">1,000 BB</div>
     <div class="hero-hand" data-testid="hero-cards" id="hero-cards"></div>
   </div>
 </main>
@@ -115,6 +129,17 @@
     <button type="button" class="btn raise-confirm" data-testid="raise-confirm" data-action="confirm-raise" id="btn-raise-confirm" hidden>Confirm Raise</button>
   </div>
 </section>
+
+<div class="rebuy-modal" id="rebuy-modal" data-testid="rebuy-modal" role="dialog" aria-label="Rebuy" hidden>
+  <div class="rebuy-dialog">
+    <h2>You busted!</h2>
+    <p>Rebuy to keep playing at this table.</p>
+    <div class="rebuy-actions">
+      <button type="button" class="btn btn-rebuy" data-testid="btn-rebuy" data-action="rebuy" id="btn-rebuy">Rebuy</button>
+      <button type="button" class="btn btn-rebuy-confirm" data-testid="rebuy-confirm" data-action="rebuy-confirm" id="btn-rebuy-confirm" hidden>Confirm Rebuy</button>
+    </div>
+  </div>
+</div>
 
 <p class="hint">window.__lastAction: <code id="last-action">null</code></p>
 
@@ -177,7 +202,16 @@
                      buttons: { fold: true, check: false, call: true, raise: true } },
     // No turn indicator element at all: buttons decide whether it is hero's turn
     no_turn_indicator: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50, turnIndicator: false,
-                         buttons: { fold: true, check: false, call: true, raise: true } }
+                         buttons: { fold: true, check: false, call: true, raise: true } },
+    // Hero busted: stack 0, rebuy modal visible, not hero's turn.
+    bust: { hero: [], board: [], pot: 0, toCall: 0, turn: false, heroStack: 0, rebuyPrompt: true,
+            buttons: { fold: false, check: false, call: false, raise: false } },
+    // Two-step rebuy: clicking Rebuy reveals the Confirm Rebuy button.
+    bust_confirm: { hero: [], board: [], pot: 0, toCall: 0, turn: false, heroStack: 0, rebuyPrompt: true,
+                    rebuyConfirm: true, buttons: { fold: false, check: false, call: false, raise: false } },
+    // Broken/sticky modal: clicking rebuy leaves the prompt open (for guard tests).
+    bust_sticky: { hero: [], board: [], pot: 0, toCall: 0, turn: false, heroStack: 0, rebuyPrompt: true,
+                   rebuySticky: true, buttons: { fold: false, check: false, call: false, raise: false } }
   };
 
   // ---------------------------------------------------------------- elements
@@ -187,14 +221,18 @@
       btnFold = $("btn-fold"), btnCheck = $("btn-check"), btnCall = $("btn-call"),
       btnRaise = $("btn-raise"), raiseBox = $("raise-box"), raiseInput = $("raise-input"),
       btnConfirm = $("btn-raise-confirm"), lastActionEl = $("last-action"), botNameEl = $("bot-name"),
-      botStackEl = $("bot-stack");
+      botStackEl = $("bot-stack"), heroStackEl = $("hero-stack"), rebuyModalEl = $("rebuy-modal"),
+      btnRebuy = $("btn-rebuy"), btnRebuyConfirm = $("btn-rebuy-confirm");
 
   var state = null;
   var confirmOpen = false;
+  var rebuyOpen = false;
+  var rebuyConfirmOpen = false;
 
   window.__lastAction = null;
   window.__actionLog = [];
   window.__clickCount = 0;
+  window.__rebuyCount = 0;
 
   // ---------------------------------------------------------------- render
   function normaliseCard(spec) {
@@ -235,11 +273,14 @@
     var s = Object.assign({
       hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50,
       buttons: { fold: true, check: false, call: true, raise: true },
-      turn: true, raiseConfirm: false, turnIndicator: true, botName: "Calling Station"
+      turn: true, raiseConfirm: false, turnIndicator: true, botName: "Calling Station",
+      heroStack: 1000, rebuyPrompt: false, rebuyConfirm: false, rebuySticky: false
     }, raw || {});
     s.buttons = Object.assign({ fold: true, check: false, call: true, raise: true }, s.buttons || {});
     state = s;
     confirmOpen = false;
+    rebuyOpen = !!s.rebuyPrompt;
+    rebuyConfirmOpen = false;
 
     var hero = Array.isArray(s.hero) ? s.hero : [];
     var board = Array.isArray(s.board) ? s.board : [];
@@ -250,6 +291,7 @@
     toCallEl.textContent = s.toCallRaw || (Number(s.toCall) > 0 ? "To call: " + formatAmount(s.toCall) + " BB" : "To call: 0 BB");
     botNameEl.textContent = s.botName || "Calling Station";
     botStackEl.textContent = formatAmount(s.botStack != null ? s.botStack : 1000) + " BB";
+    heroStackEl.textContent = formatAmount(s.heroStack != null ? s.heroStack : 1000) + " BB";
 
     var isTurn = s.turn !== false;
 
@@ -273,7 +315,15 @@
     btnCall.textContent = Number(s.toCall) > 0 ? "Call " + formatAmount(s.toCall) : "Call";
     raiseInput.value = "";
     btnConfirm.hidden = !(isTurn && s.raiseConfirm && confirmOpen);
+    renderRebuy();
     renderLastAction();
+  }
+
+  function renderRebuy() {
+    if (!rebuyModalEl) return;
+    rebuyModalEl.hidden = !rebuyOpen;
+    btnRebuy.hidden = !(rebuyOpen && !rebuyConfirmOpen);
+    btnRebuyConfirm.hidden = !(rebuyOpen && rebuyConfirmOpen);
   }
 
   function renderLastAction() {
@@ -340,6 +390,35 @@
     recordAction("raise", readRaiseAmount());
   });
 
+  function finishRebuyVisual() {
+    window.__rebuyCount = (window.__rebuyCount || 0) + 1;
+    if (state && state.rebuySticky) {
+      // Broken modal: stay open at 0 stack so guards/cooldown can be tested.
+      rebuyConfirmOpen = false;
+      renderRebuy();
+      return;
+    }
+    rebuyOpen = false;
+    rebuyConfirmOpen = false;
+    if (state) state.heroStack = 1000;
+    heroStackEl.textContent = formatAmount(state && state.heroStack != null ? state.heroStack : 1000) + " BB";
+    renderRebuy();
+  }
+
+  btnRebuy.addEventListener("click", function () {
+    recordAction("rebuy", null);
+    if (state && state.rebuyConfirm && !rebuyConfirmOpen) {
+      rebuyConfirmOpen = true;
+      renderRebuy();
+      return;
+    }
+    finishRebuyVisual();
+  });
+  btnRebuyConfirm.addEventListener("click", function () {
+    recordAction("rebuy-confirm", null);
+    finishRebuyVisual();
+  });
+
   // ---------------------------------------------------------------- public API
   window.__mock = {
     scenarios: Object.keys(SCENARIOS),
@@ -354,6 +433,7 @@
       window.__lastAction = null;
       window.__actionLog = [];
       window.__clickCount = 0;
+      window.__rebuyCount = 0;
       renderLastAction();
     }
   };

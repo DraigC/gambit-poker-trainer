@@ -45,6 +45,9 @@ from engine.exploits import ARCHETYPES, BOT_TYPES
 DEFAULT_POLL_MS = 800
 MIN_POLL_MS = 50
 HUMAN_DELAY_RANGE = (1.2, 2.8)  # seconds, per the spec
+DEFAULT_MAX_REBUYS = 10
+REBUY_DELAY_RANGE = (1.5, 3.0)  # seconds, per the rebuy spec
+REBUY_COOLDOWN_S = 10.0
 
 TIER_LABELS = {
     "nutted": "Nutted · ≥75%",
@@ -199,6 +202,19 @@ class HudPrinter:
     def click_failed(self, fingerprint: str) -> None:
         self.warn(f"click could not be performed for turn {fingerprint} (button/input missing or disabled); retrying next poll")
 
+    def rebuy_dry_run(self) -> None:
+        self.emit(self.paint("[REBUY] Detected bust/rebuy prompt -> would click REBUY (DRY-RUN)", "yellow", "bold"))
+
+    def rebuy_acted(self, count: int, max_rebuys: int) -> None:
+        limit = str(max_rebuys) if int(max_rebuys) > 0 else "unlimited"
+        self.emit(
+            self.paint(
+                f"[REBUY] clicked REBUY (rebuy {count}/{limit}); cooling down {REBUY_COOLDOWN_S:.0f}s",
+                "green",
+                "bold",
+            )
+        )
+
 
 # ---------------------------------------------------------------------------
 # Turn guard
@@ -301,6 +317,30 @@ def format_amount(amount: float) -> str:
     return f"{value:.1f}"
 
 
+def execute_rebuy(page: Any, selectors: Mapping[str, Any], pointer: HumanPointer) -> bool:
+    """Click Rebuy (and a confirmation button if a modal appears). Never raises."""
+    rebuy_sel = str(selectors.get("btn_rebuy") or "")
+    confirm_sel = str(selectors.get("rebuy_confirm") or "")
+    target = _first_actionable(page, rebuy_sel)
+    if target is None:
+        return False
+    if not pointer.click(target):
+        return False
+    if not confirm_sel:
+        return True
+    # Two-step rebuy: a confirmation modal/button may appear after the click.
+    confirm_loc = _first_actionable(page, confirm_sel)
+    if confirm_loc is None:
+        try:
+            page.locator(confirm_sel).first.wait_for(state="visible", timeout=800)
+        except Exception:  # noqa: BLE001 - one-step sites never show it
+            pass
+        confirm_loc = _first_actionable(page, confirm_sel)
+    if confirm_loc is not None:
+        return pointer.click(confirm_loc)
+    return True
+
+
 def execute_action(
     page: Any,
     decision: Mapping[str, Any],
@@ -400,6 +440,9 @@ class AutoPlayer:
         self.page: Any = None
         self.pointer: HumanPointer | None = None
         self.poll_s = max(MIN_POLL_MS, int(getattr(args, "poll_ms", DEFAULT_POLL_MS))) / 1000.0
+        self.rebuy_count = 0
+        self._last_rebuy_at: float | None = None
+        self._rebuy_dry_run_logged = False
         self._prev_handlers: dict[int, Any] = {}
 
     # -- signals -----------------------------------------------------------
@@ -437,6 +480,65 @@ class AutoPlayer:
                 return True
             time.sleep(min(0.05, remaining))
 
+    # -- bust / rebuy ------------------------------------------------------
+    def _handle_rebuy(self, raw: Mapping[str, Any]) -> dict[str, Any]:
+        args = self.args
+        live = bool(args.live)
+        if not getattr(args, "auto_rebuy", True):
+            self.printer.status("[REBUY] bust/rebuy prompt detected; auto-rebuy disabled (--no-auto-rebuy)")
+            return {"status": "rebuy_disabled"}
+        max_rebuys = int(getattr(args, "max_rebuys", DEFAULT_MAX_REBUYS))
+        if max_rebuys > 0 and self.rebuy_count >= max_rebuys:
+            self.printer.status(f"[REBUY] maximum rebuys reached ({self.rebuy_count}/{max_rebuys}); not clicking")
+            return {"status": "rebuy_limit"}
+        if not live:
+            if not self._rebuy_dry_run_logged:
+                self.printer.rebuy_dry_run()
+                self._rebuy_dry_run_logged = True
+            if getattr(args, "json_out", False):
+                self.printer.json_line({
+                    "mode": "dry-run", "event": "rebuy",
+                    "rebuy_available": True, "rebuy_count": self.rebuy_count,
+                    "max_rebuys": max_rebuys,
+                })
+            return {"status": "rebuy_dry_run"}
+
+        now = time.monotonic()
+        if self._last_rebuy_at is not None:
+            remaining = REBUY_COOLDOWN_S - (now - self._last_rebuy_at)
+            if remaining > 0:
+                self.printer.status(f"[REBUY] cooling down {remaining:.1f}s before next rebuy")
+                return {"status": "rebuy_cooldown"}
+
+        delay = self.rng.uniform(*REBUY_DELAY_RANGE)
+        self.printer.status(f"bust/rebuy prompt detected; waiting {delay:.2f}s before rebuy")
+        if not self._sleep(delay):
+            self.printer.info("interrupted during rebuy delay; no click performed")
+            return {"status": "interrupted"}
+
+        # Re-verify after the delay: never click if the prompt vanished or the
+        # hand resumed while we were waiting.
+        raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
+        if not isinstance(raw2, dict) or raw2.get("_error") or not raw2.get("rebuy_available"):
+            self.printer.warn("rebuy prompt disappeared during delay; aborting rebuy click")
+            return {"status": "changed"}
+
+        assert self.pointer is not None
+        if not execute_rebuy(self.page, self.selectors, self.pointer):
+            self.printer.warn("[REBUY] could not click rebuy button/input; retrying next poll")
+            return {"status": "rebuy_click_failed"}
+        self.rebuy_count += 1
+        self._last_rebuy_at = time.monotonic()
+        self.printer.reset_status()
+        self.printer.rebuy_acted(self.rebuy_count, max_rebuys)
+        if getattr(args, "json_out", False):
+            self.printer.json_line({
+                "mode": "live", "event": "rebuy",
+                "rebuy_count": self.rebuy_count, "max_rebuys": max_rebuys,
+                "cooldown_s": REBUY_COOLDOWN_S,
+            })
+        return {"status": "rebuy_acted", "rebuy_count": self.rebuy_count}
+
     # -- one poll cycle ----------------------------------------------------
     def _cycle(self) -> dict[str, Any]:
         args = self.args
@@ -445,6 +547,10 @@ class AutoPlayer:
             err = raw.get("_error") if isinstance(raw, dict) else "empty snapshot"
             self.printer.status(f"DOM read issue ({err}); retrying")
             return {"status": "error"}
+
+        if raw.get("rebuy_available"):
+            return self._handle_rebuy(raw)
+        self._rebuy_dry_run_logged = False
 
         state = parse_game_state(raw)
         if not state.is_hero_turn:
@@ -564,7 +670,9 @@ class AutoPlayer:
                         except Exception as exc:  # noqa: BLE001 - transient DOM re-renders never crash the loop
                             self.printer.warn(f"poll error (will retry): {type(exc).__name__}: {exc}")
                             result = {"status": "error"}
-                        if bool(args.once) and result.get("status") in ("decided", "acted"):
+                        if bool(args.once) and result.get("status") in (
+                            "decided", "acted", "rebuy_dry_run", "rebuy_acted", "rebuy_limit", "rebuy_disabled",
+                        ):
                             break
                         wait = self.poll_s - (time.monotonic() - cycle_start)
                         if not self._sleep(wait):
@@ -610,6 +718,14 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--browser-path", default=None, help="browser executable override (default: auto-detected Brave)")
     ap.add_argument("--headless", action="store_true", help="launch headless (automated tests; falls back to bundled Chromium if Brave is absent)")
     ap.add_argument("--json", dest="json_out", action="store_true", help="also print one 'JSON {...}' line per decision")
+    rebuy = ap.add_mutually_exclusive_group()
+    rebuy.add_argument("--auto-rebuy", dest="auto_rebuy", action="store_true", help="automatically rebuy when Hero busts (default)")
+    rebuy.add_argument("--no-auto-rebuy", dest="auto_rebuy", action="store_false", help="disable automatic rebuy on bust")
+    ap.set_defaults(auto_rebuy=True)
+    ap.add_argument(
+        "--max-rebuys", type=int, default=DEFAULT_MAX_REBUYS,
+        help=f"maximum automatic rebuys per run; 0 = unlimited (default: {DEFAULT_MAX_REBUYS})",
+    )
     return ap
 
 
@@ -628,6 +744,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if result.get("cancelled") else 0
     if args.opponents < 1 or args.opponents > 8:
         ap.error("--opponents must be between 1 and 8")
+    if args.max_rebuys < 0:
+        ap.error("--max-rebuys must be 0 (unlimited) or greater")
     if args.poll_ms < MIN_POLL_MS:
         args.poll_ms = MIN_POLL_MS
     return AutoPlayer(args).run()

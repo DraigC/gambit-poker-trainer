@@ -92,11 +92,19 @@ cd /home/draig/opencode-lab/poker-trainer
   decision state is fingerprinted (`hero|board|pot|to_call`); a bounded
   `TurnGuard` guarantees the same turn is never clicked twice while the site
   is still re-rendering, even at the cost of skipping an ambiguous state.
+- **Auto-rebuy:** when the extracted DOM reports `rebuy_available` (Hero stack
+  `0` or a visible Rebuy/Top Up/Add Chips/Reload/Play Again/Buy In prompt, and
+  not currently Hero's turn), `--dry-run` logs
+  `[REBUY] Detected bust/rebuy prompt -> would click REBUY (DRY-RUN)` and
+  `--live` waits a random 1.5–3.0 s, re-checks the prompt, clicks Rebuy (plus
+  `rebuy_confirm` if a confirmation modal appears), logs the incremented
+  counter, and enforces a 10 s cooldown before another rebuy.
 - Flags: `--bot-type nit|calling_station|tag|lag|trapper` (default
   `calling_station`), `--opponents N` (default `1`), `--poll-ms MS` (default
   `800`, minimum `50`), `--url`, `--browser-path PATH` (override auto-detected
-  Brave), plus extras `--once`, `--seed N`, `--profile-dir DIR`, `--headless`,
-  `--json`.
+  Brave), `--auto-rebuy` (default) / `--no-auto-rebuy`, `--max-rebuys N`
+  (default `10`; `0` = unlimited), plus extras `--once`, `--seed N`,
+  `--profile-dir DIR`, `--headless`, `--json`.
 
 ### Decision rules
 
@@ -119,12 +127,12 @@ Built on `engine.equity.monte_carlo_equity(..., iterations=2500)` +
 
 | File | Role |
 | --- | --- |
-| `bot/selectors.json` | Configurable selectors (`turn_indicator`, `hero_cards`, `board_cards`, `pot_amount`, `to_call_amount`, `btn_fold/check/call/raise`, `raise_input`, `raise_confirm`): Gambit Play Bots `data-testid`/`aria-label`/Pressable action labels first, generic mock-matching fallbacks after. Button selectors use Playwright `:has(:text-matches(...))` for dynamic `Bet:`/`Raise:`/`Call:`/`All-In:` labels |
-| `bot/browser.py` | Persistent headed Brave context (`./brave_profile`, auto-detected Brave or `--browser-path`), URL normalisation, in-page snapshot extraction (SVG face `src`s, role=img `aria-label` pot, hero-seat `ACTION` pill, exact action-label filtering), looping `--inspect` capture |
+| `bot/selectors.json` | Configurable selectors (`turn_indicator`, `hero_cards`, `board_cards`, `pot_amount`, `to_call_amount`, `btn_fold/check/call/raise`, `raise_input`, `raise_confirm`, `btn_rebuy`, `rebuy_confirm`, `hero_stack`): Gambit Play Bots `data-testid`/`aria-label`/Pressable action labels first, generic mock-matching fallbacks after. Button selectors use Playwright `:has(:text-matches(...))` for dynamic `Bet:`/`Raise:`/`Call:`/`All-In:` labels and case-insensitive rebuy text matching |
+| `bot/browser.py` | Persistent headed Brave context (`./brave_profile`, auto-detected Brave or `--browser-path`), URL normalisation, in-page snapshot extraction (SVG face `src`s, role=img `aria-label` pot, hero-seat `ACTION` pill, exact action-label filtering, hero stack / `rebuy_available`), looping `--inspect` capture |
 | `bot/parser.py` | Pure DOM → `GameState` parser: Gambit unlabelled SVG face cards decoded via a 52-entry SHA-1 table (`parse_svg_card`), cards from text/alt/aria-label/data-card/CSS classes (`A♠`, `Ah`, `ace_of_spades`, `10d`), odometer-pot protection, `Call: N` to-call derivation, currency/BB-stripped numbers, turn detection, available buttons, duplicate/street validation, `turn_fingerprint` |
 | `bot/decision.py` | Bridges parsed state to `engine/` and maps verdict + exploit cell to a safe, button-validated action |
-| `bot/autoplayer.py` | CLI, HUD printer, `TurnGuard`, `HumanPointer`, bounded raise flow (fill sizing → Raise → optional confirm), per-cycle exception isolation, clean SIGINT/SIGTERM shutdown |
-| `tests/mock_gambit.html` | Self-contained interactive mock table with scenarios, `window.__mock`, `window.__lastAction`, action telemetry |
+| `bot/autoplayer.py` | CLI, HUD printer, `TurnGuard`, `HumanPointer`, bounded raise flow (fill sizing → Raise → optional confirm), auto-rebuy loop with `--no-auto-rebuy`/`--max-rebuys`/10 s cooldown, per-cycle exception isolation, clean SIGINT/SIGTERM shutdown |
+| `tests/mock_gambit.html` | Self-contained interactive mock table with scenarios (including bust/rebuy modal + sticky/confirm variants), `window.__mock`, `window.__lastAction`, action telemetry |
 | `tests/` | `test_parser.py`, `test_decision.py`, `test_autoplayer.py`, `test_e2e_playwright.py`, captured Gambit face fixture (`tests/fixtures/gambit_face_cards.json`) + local HTTP harness (`conftest.py`) |
 
 Environment overrides for automation/tests: `GAMBIT_BOT_HEADLESS=1`,

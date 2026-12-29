@@ -9,13 +9,18 @@ import time
 
 import pytest
 
+from bot import autoplayer as autoplayer_mod
 from bot.autoplayer import (
     AutoPlayer,
+    DEFAULT_MAX_REBUYS,
     HudPrinter,
     HumanPointer,
+    REBUY_COOLDOWN_S,
+    REBUY_DELAY_RANGE,
     TurnGuard,
     build_parser,
     execute_action,
+    execute_rebuy,
     format_amount,
     main,
 )
@@ -30,6 +35,7 @@ SELECTORS = {
     "raise_input": "#amount",
     "raise_confirm": "#confirm",
 }
+REBUY_SELECTORS = dict(SELECTORS, btn_rebuy="#rebuy", rebuy_confirm="#rebuy-confirm")
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +381,46 @@ def test_execute_action_raise_preopened_confirm_and_inputless_flows() -> None:
 
 
 # ---------------------------------------------------------------------------
+# execute_rebuy
+# ---------------------------------------------------------------------------
+
+def test_execute_rebuy_clicks_one_step_and_optional_confirm() -> None:
+    # Missing rebuy button -> False, never raises.
+    page = FakePage()
+    pointer = HumanPointer(page, random.Random(1))
+    assert execute_rebuy(page, REBUY_SELECTORS, pointer) is False
+    assert page.mouse.clicks == []
+
+    # One-step rebuy (no confirmation modal visible/appearing).
+    rebuy = FakeLocator("rebuy", box=(10, 20, 100, 40))
+    confirm = FakeLocator("confirm", visible=False, box=(200, 20, 100, 40))
+    page = FakePage({"#rebuy": [rebuy], "#rebuy-confirm": [confirm]})
+    pointer = HumanPointer(page, random.Random(2))
+    assert execute_rebuy(page, REBUY_SELECTORS, pointer) is True
+    assert len(page.mouse.clicks) == 1
+    assert confirm.waited == [] or all(w["state"] == "visible" for w in confirm.waited)
+
+    # Two-step rebuy: clicking Rebuy reveals Confirm Rebuy, which is clicked too.
+    rebuy = FakeLocator("rebuy", box=(10, 20, 100, 40))
+    confirm = FakeLocator("confirm", visible=False, box=(200, 20, 100, 40))
+
+    def on_click(x, y):
+        if 10 <= x <= 110 and 20 <= y <= 60:
+            confirm.visible = True
+
+    page = FakePage({"#rebuy": [rebuy], "#rebuy-confirm": [confirm]}, on_click=on_click)
+    pointer = HumanPointer(page, random.Random(3))
+    assert execute_rebuy(page, REBUY_SELECTORS, pointer) is True
+    assert len(page.mouse.clicks) == 2
+
+    # Hidden/disabled rebuy button is never clicked.
+    page = FakePage({"#rebuy": [FakeLocator("rebuy", visible=False)]})
+    pointer = HumanPointer(page, random.Random(4))
+    assert execute_rebuy(page, REBUY_SELECTORS, pointer) is False
+    assert page.mouse.clicks == []
+
+
+# ---------------------------------------------------------------------------
 # CLI + AutoPlayer helpers
 # ---------------------------------------------------------------------------
 
@@ -387,15 +433,29 @@ def test_cli_defaults_and_mutually_exclusive_modes() -> None:
     assert ap.parse_args(["--live"]).live is True
     assert ap.parse_args(["--dry-run"]).live is False
     assert ap.parse_args(["--bot-type", "nit", "--opponents", "3", "--poll-ms", "250"]).bot_type == "nit"
+    # Auto-rebuy is on by default; --no-auto-rebuy disables; --max-rebuys defaults to 10.
+    assert defaults.auto_rebuy is True and defaults.max_rebuys == DEFAULT_MAX_REBUYS == 10
+    assert ap.parse_args(["--no-auto-rebuy"]).auto_rebuy is False
+    assert ap.parse_args(["--auto-rebuy"]).auto_rebuy is True
+    assert ap.parse_args(["--max-rebuys", "0"]).max_rebuys == 0
+    assert ap.parse_args(["--max-rebuys", "3"]).max_rebuys == 3
+    assert REBUY_DELAY_RANGE == (1.5, 3.0) and REBUY_COOLDOWN_S == 10.0
+    help_text = ap.format_help()
+    for flag in ("--auto-rebuy", "--no-auto-rebuy", "--max-rebuys"):
+        assert flag in help_text
 
     with pytest.raises(SystemExit):
         ap.parse_args(["--dry-run", "--live"])
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--auto-rebuy", "--no-auto-rebuy"])
     with pytest.raises(SystemExit):
         ap.parse_args(["--bot-type", "maniac"])
     with pytest.raises(SystemExit):
         main(["--opponents", "9"])
     with pytest.raises(SystemExit):
         main(["--opponents", "0"])
+    with pytest.raises(SystemExit):
+        main(["--max-rebuys", "-1"])
     with pytest.raises(SystemExit):
         main(["--inspect", "--live"])
 
@@ -427,3 +487,83 @@ def test_autoplayer_poll_interval_is_clamped_and_signals_restore() -> None:
     finally:
         player._restore_signals()
     assert before is False and player.stop is True
+
+
+# ---------------------------------------------------------------------------
+# Auto-rebuy loop and safety guards (no browser needed)
+# ---------------------------------------------------------------------------
+
+def _rebuy_player(args_list: list[str], stream: io.StringIO, monkeypatch) -> tuple[AutoPlayer, FakePage, FakeLocator]:
+    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", lambda page, sel: {"rebuy_available": True})
+    args = build_parser().parse_args(args_list)
+    player = AutoPlayer(args, selectors=REBUY_SELECTORS, printer=HudPrinter(color=False, stream=stream))
+    rebuy = FakeLocator("rebuy", box=(10, 20, 100, 40))
+    page = FakePage({"#rebuy": [rebuy]})
+    player.page = page
+    player.pointer = HumanPointer(page, random.Random(1))
+    player._sleep = lambda seconds: True  # type: ignore[method-assign]
+    return player, page, rebuy
+
+
+def test_autoplayer_rebuy_dry_run_logs_without_clicking(monkeypatch) -> None:
+    stream = io.StringIO()
+    player, page, _ = _rebuy_player(["--dry-run"], stream, monkeypatch)
+    result = player._cycle()
+    assert result["status"] == "rebuy_dry_run"
+    assert player.rebuy_count == 0
+    assert page.mouse.clicks == []
+    out = stream.getvalue()
+    assert "[REBUY] Detected bust/rebuy prompt -> would click REBUY (DRY-RUN)" in out
+    # Repeated polls over the same prompt do not spam the dry-run line.
+    player._cycle()
+    assert stream.getvalue().count("[REBUY] Detected bust/rebuy prompt") == 1
+
+
+def test_autoplayer_rebuy_live_click_cooldown_and_max_rebuys(monkeypatch) -> None:
+    stream = io.StringIO()
+    player, page, _ = _rebuy_player(["--live", "--max-rebuys", "2"], stream, monkeypatch)
+    result = player._cycle()
+    assert result["status"] == "rebuy_acted" and player.rebuy_count == 1
+    assert len(page.mouse.clicks) == 1
+    out = stream.getvalue()
+    assert "[REBUY] clicked REBUY (rebuy 1/2)" in out
+    assert "cooling down 10s" in out
+
+    # Immediate second poll is blocked by the 10s cooldown.
+    result = player._cycle()
+    assert result["status"] == "rebuy_cooldown"
+    assert player.rebuy_count == 1 and len(page.mouse.clicks) == 1
+    assert "[REBUY] cooling down" in stream.getvalue()
+
+    # Once the cooldown has elapsed a second rebuy is allowed...
+    player._last_rebuy_at = time.monotonic() - REBUY_COOLDOWN_S - 1.0
+    result = player._cycle()
+    assert result["status"] == "rebuy_acted" and player.rebuy_count == 2
+    assert len(page.mouse.clicks) == 2
+    assert "[REBUY] clicked REBUY (rebuy 2/2)" in stream.getvalue()
+
+    # ...but --max-rebuys stops any further clicks, even after the cooldown.
+    player._last_rebuy_at = time.monotonic() - REBUY_COOLDOWN_S - 1.0
+    result = player._cycle()
+    assert result["status"] == "rebuy_limit"
+    assert player.rebuy_count == 2 and len(page.mouse.clicks) == 2
+    assert "[REBUY] maximum rebuys reached (2/2); not clicking" in stream.getvalue()
+
+    # --max-rebuys 0 means unlimited (cooldown still applies).
+    stream_unlimited = io.StringIO()
+    unlimited, page_unlimited, _ = _rebuy_player(["--live", "--max-rebuys", "0"], stream_unlimited, monkeypatch)
+    unlimited.rebuy_count = 99
+    unlimited._last_rebuy_at = time.monotonic() - REBUY_COOLDOWN_S - 1.0
+    result = unlimited._cycle()
+    assert result["status"] == "rebuy_acted" and unlimited.rebuy_count == 100
+    assert len(page_unlimited.mouse.clicks) == 1
+    assert "[REBUY] clicked REBUY (rebuy 100/unlimited)" in stream_unlimited.getvalue()
+
+
+def test_autoplayer_rebuy_no_auto_rebuy_disables_clicks(monkeypatch) -> None:
+    stream = io.StringIO()
+    player, page, _ = _rebuy_player(["--live", "--no-auto-rebuy"], stream, monkeypatch)
+    result = player._cycle()
+    assert result["status"] == "rebuy_disabled"
+    assert player.rebuy_count == 0 and page.mouse.clicks == []
+    assert "auto-rebuy disabled (--no-auto-rebuy)" in stream.getvalue()

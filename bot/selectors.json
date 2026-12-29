@@ -10,6 +10,9 @@
   "btn_raise": "div[tabindex='0']:has(:text-matches(\"^(?:(?:Bet|Raise)(?::|$)|All-In:)\")), [data-testid='btn-raise'], button.btn-raise, button[data-action='raise']",
   "raise_input": "input[inputmode='numeric'], [data-testid='raise-input'], input.raise-input, input[name='raise-amount']",
   "raise_confirm": "[data-testid='raise-confirm'], button.raise-confirm, button[data-action='confirm-raise']",
+  "btn_rebuy": "button:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), div[tabindex='0']:has(:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\")), [role='button']:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), [data-testid='btn-rebuy'], button.btn-rebuy, button[data-action='rebuy']",
+  "rebuy_confirm": "button:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\")), [role='button']:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), [data-testid='rebuy-confirm'], [data-testid='btn-rebuy-confirm'], button.rebuy-confirm, button[data-action='rebuy-confirm']",
+  "hero_stack": "[data-testid='hero-stack'], [data-testid='hero-stack-amount'], [data-testid='hero-seat-block'] [data-testid='seat-stack'], .hero-stack, .hero .stack, [data-stack='hero']",
 
   "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
   "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",

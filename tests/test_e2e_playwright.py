@@ -28,6 +28,7 @@ from bot.autoplayer import (
     DEFAULT_POLL_MS,
     HUMAN_DELAY_RANGE,
     MIN_POLL_MS,
+    REBUY_DELAY_RANGE,
     HumanPointer,
     execute_action,
 )
@@ -118,6 +119,63 @@ def test_mock_table_interactive_and_sets_window_last_action(mock_server: MockGam
         page.evaluate("window.__mock.reset()")
         assert page.evaluate("window.__lastAction") is None
         assert page.evaluate("window.__actionLog.length") == 0
+        browser.close()
+
+
+def test_rebuy_modal_detection_selectors_and_turn_guard(mock_server: MockGambitServer) -> None:
+    selectors = browser_mod.load_selectors()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1200, "height": 900})
+        page.goto(mock_server.url("bust"))
+
+        snap = browser_mod.extract_snapshot(page, selectors)
+        assert snap["rebuy_available"] is True
+        assert snap["rebuy_prompt_visible"] is True
+        assert snap["hero_stack"] == 0
+        assert snap["rebuy"]["visible"] is True
+        assert snap["rebuy"]["text"] == "Rebuy"
+        rebuild_loc = page.locator(selectors["btn_rebuy"])
+        assert any(rebuild_loc.nth(i).is_visible() for i in range(rebuild_loc.count()))
+
+        # Hero stack 0 without a modal still counts as busted when not acting.
+        page.evaluate(
+            """() => window.__mock.set({
+                hero: [], board: [], pot: 0, toCall: 0, turn: false,
+                heroStack: 0, rebuyPrompt: false,
+                buttons: {fold: false, check: false, call: false, raise: false}
+            })"""
+        )
+        assert browser_mod.extract_snapshot(page, selectors)["rebuy_available"] is True
+
+        # An active hand turn suppresses rebuy detection even if a prompt/0 stack exists.
+        page.evaluate(
+            """() => window.__mock.set({
+                hero: ['Ah', 'Kd'], board: ['Qs', 'Jh', '2c'], pot: 100, toCall: 50,
+                turn: true, heroStack: 0, rebuyPrompt: true,
+                buttons: {fold: true, check: false, call: true, raise: true}
+            })"""
+        )
+        assert browser_mod.extract_snapshot(page, selectors)["rebuy_available"] is False
+
+        # Normal table with a stack and no prompt -> no rebuy.
+        page.evaluate("window.__mock.setScenario('flop')")
+        snap_flop = browser_mod.extract_snapshot(page, selectors)
+        assert snap_flop["rebuy_available"] is False and snap_flop["hero_stack"] == 1000
+
+        # Two-step modal: Confirm Rebuy selector appears after clicking Rebuy.
+        page.evaluate("window.__mock.setScenario('bust_confirm')")
+        assert any(page.locator(selectors["rebuy_confirm"]).nth(i).is_visible()
+                   for i in range(page.locator(selectors["rebuy_confirm"]).count())) is False
+        page.evaluate(
+            """() => {
+                const el = [...document.querySelectorAll('[data-testid="btn-rebuy"]')]
+                    .find(e => e.offsetParent !== null);
+                el.click();
+            }"""
+        )
+        confirm_loc = page.locator(selectors["rebuy_confirm"])
+        assert any(confirm_loc.nth(i).is_visible() for i in range(confirm_loc.count()))
         browser.close()
 
 
@@ -530,6 +588,101 @@ def test_live_waits_when_turn_indicator_is_inactive(mock_server: MockGambitServe
 
 
 # ---------------------------------------------------------------------------
+# 3b. Auto-rebuy
+# ---------------------------------------------------------------------------
+
+def test_rebuy_dry_run_logs_without_clicking(mock_server: MockGambitServer, tmp_path: Path) -> None:
+    mock_server.reset()
+    res = run_bot(
+        "--dry-run", "--once", "--url", mock_server.url("bust"), "--poll-ms", "100",
+        profile_dir=profile(tmp_path),
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "Traceback" not in out
+    assert "[REBUY] Detected bust/rebuy prompt -> would click REBUY (DRY-RUN)" in out
+    assert "[live] clicked" not in out
+    assert mock_server.snapshot_actions() == []
+
+
+def test_rebuy_live_clicks_rebuy_with_human_delay(mock_server: MockGambitServer, tmp_path: Path) -> None:
+    mock_server.reset()
+    bot = RunningBot(
+        "--live", "--url", mock_server.url("bust"), "--poll-ms", "100", "--seed", "7",
+        profile_dir=profile(tmp_path),
+    )
+    try:
+        actions = mock_server.wait_for_actions(1, timeout=40)
+        first = actions[0]
+        assert first["action"] == "rebuy"
+        elapsed = first["_received_at"] - bot.started_at
+        assert elapsed >= REBUY_DELAY_RANGE[0], f"rebuy clicked after only {elapsed:.2f}s"
+        assert elapsed <= REBUY_DELAY_RANGE[1] + 15.0, f"rebuy click took {elapsed:.2f}s"
+        # The mock modal closes and restores the stack after the click.
+        time.sleep(1.0)
+        assert len(mock_server.snapshot_actions()) == 1
+        rc, out = bot.interrupt()
+    finally:
+        bot.kill()
+    assert rc == 0, out
+    assert "Traceback" not in out
+    assert "[REBUY] clicked REBUY (rebuy 1/10)" in out
+    assert "cooling down 10s" in out
+
+
+def test_rebuy_live_clicks_confirmation_modal_when_present(mock_server: MockGambitServer, tmp_path: Path) -> None:
+    mock_server.reset()
+    res = run_bot(
+        "--live", "--once", "--url", mock_server.url("bust_confirm"), "--poll-ms", "100", "--seed", "7",
+        profile_dir=profile(tmp_path),
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "Traceback" not in out
+    actions = mock_server.snapshot_actions()
+    assert [a["action"] for a in actions] == ["rebuy", "rebuy-confirm"]
+    assert out.count("[REBUY] clicked REBUY (rebuy 1/10)") == 1
+
+
+def test_rebuy_live_respects_max_rebuys_on_sticky_modal(mock_server: MockGambitServer, tmp_path: Path) -> None:
+    mock_server.reset()
+    bot = RunningBot(
+        "--live", "--max-rebuys", "1", "--url", mock_server.url("bust_sticky"),
+        "--poll-ms", "100", "--seed", "7", profile_dir=profile(tmp_path),
+    )
+    try:
+        actions = mock_server.wait_for_actions(1, timeout=40)
+        assert actions[0]["action"] == "rebuy"
+        time.sleep(1.8)
+        assert len(mock_server.snapshot_actions()) == 1, "max-rebuys must block a second click"
+        rc, out = bot.interrupt()
+    finally:
+        bot.kill()
+    assert rc == 0, out
+    assert "Traceback" not in out
+    assert "[REBUY] clicked REBUY (rebuy 1/1)" in out
+    assert "[REBUY] maximum rebuys reached (1/1); not clicking" in out
+
+
+def test_rebuy_live_no_auto_rebuy_never_clicks(mock_server: MockGambitServer, tmp_path: Path) -> None:
+    mock_server.reset()
+    bot = RunningBot(
+        "--live", "--no-auto-rebuy", "--url", mock_server.url("bust_sticky"),
+        "--poll-ms", "100", "--seed", "7", profile_dir=profile(tmp_path),
+    )
+    try:
+        time.sleep(REBUY_DELAY_RANGE[1] + 0.4)
+        assert mock_server.snapshot_actions() == [], "--no-auto-rebuy must never click Rebuy"
+        rc, out = bot.interrupt()
+    finally:
+        bot.kill()
+    assert rc == 0, out
+    assert "Traceback" not in out
+    assert "auto-rebuy disabled (--no-auto-rebuy)" in out
+    assert "[REBUY] clicked" not in out
+
+
+# ---------------------------------------------------------------------------
 # 4. --inspect
 # ---------------------------------------------------------------------------
 
@@ -790,7 +943,10 @@ def test_run_bot_sh_is_executable_and_forwards_arguments() -> None:
     res = subprocess.run([str(script), "--help"], cwd=str(PROJECT_ROOT), capture_output=True, text=True, timeout=30)
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
-    for flag in ("--inspect", "--dry-run", "--live", "--bot-type", "--opponents", "--poll-ms", "--url", "--browser-path"):
+    for flag in (
+        "--inspect", "--dry-run", "--live", "--bot-type", "--opponents", "--poll-ms", "--url",
+        "--browser-path", "--auto-rebuy", "--no-auto-rebuy", "--max-rebuys",
+    ):
         assert flag in out, f"{flag} missing from run_bot.sh --help"
     assert "--dry-run" in out and "default" in out.lower()
 
@@ -799,7 +955,10 @@ def test_cli_help_lists_spec_flags_and_defaults() -> None:
     res = subprocess.run(bot_cmd("--help"), cwd=str(PROJECT_ROOT), capture_output=True, text=True, timeout=30)
     out = res.stdout
     assert res.returncode == 0
-    for flag in ("--inspect", "--dry-run", "--live", "--bot-type", "--opponents", "--poll-ms", "--url", "--browser-path"):
+    for flag in (
+        "--inspect", "--dry-run", "--live", "--bot-type", "--opponents", "--poll-ms", "--url",
+        "--browser-path", "--auto-rebuy", "--no-auto-rebuy", "--max-rebuys",
+    ):
         assert flag in out
     assert DEFAULT_POLL_MS == 800 and DEFAULT_ITERATIONS == 2500
     assert HUMAN_DELAY_RANGE == (1.2, 2.8) and MIN_POLL_MS == 50
