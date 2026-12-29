@@ -1,0 +1,17 @@
+{
+  "turn_indicator": "[data-testid='hero-seat-block'], [data-testid='turn-indicator'], .turn-indicator, .your-turn, [data-turn='hero']",
+  "hero_cards": "[data-testid='hero-cards-press'] img[src^='data:image/svg+xml'], [data-testid='hero-cards'] .card, .hero-cards .card, .hero-hand .card, [data-zone='hero'] .card",
+  "board_cards": "[data-testid^='board-card-'] img[src^='data:image/svg+xml'], [data-testid='board-cards'] .card, .board-cards .card, .community-cards .card, [data-zone='board'] .card",
+  "pot_amount": "[data-testid='pot-amount'], .pot-amount, .pot .amount, .pot-value, [role='img'][aria-label]:not([aria-label*=' '])",
+  "to_call_amount": "[data-testid='to-call-amount'], .to-call-amount, .call-amount, .to-call-value",
+  "btn_fold": "div[tabindex='0']:has(:text-matches(\"^Fold$\")), [data-testid='btn-fold'], button.btn-fold, button[data-action='fold']",
+  "btn_check": "div[tabindex='0']:has(:text-matches(\"^Check$\")), [data-testid='btn-check'], button.btn-check, button[data-action='check']",
+  "btn_call": "div[tabindex='0']:has(:text-matches(\"^Call(?::|$)\")), [data-testid='btn-call'], button.btn-call, button[data-action='call']",
+  "btn_raise": "div[tabindex='0']:has(:text-matches(\"^(?:(?:Bet|Raise)(?::|$)|All-In:)\")), [data-testid='btn-raise'], button.btn-raise, button[data-action='raise']",
+  "raise_input": "input[inputmode='numeric'], [data-testid='raise-input'], input.raise-input, input[name='raise-amount']",
+  "raise_confirm": "[data-testid='raise-confirm'], button.raise-confirm, button[data-action='confirm-raise']",
+
+  "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
+  "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",
+  "card_attributes": ["data-card", "data-value", "data-cards", "data-rank", "data-suit", "aria-label", "alt", "title", "src"]
+}

@@ -1,0 +1,1356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Gambit Bot-Exploit Trainer</title>
+<style>
+:root{
+  --bg:#0f1115; --bg-2:#0b0d11; --panel:#181b22; --panel-2:#1e232d; --panel-3:#252b37;
+  --border:#2a3140; --border-soft:#212734; --text:#e8ecf4; --muted:#8b95a7; --faint:#5d6678;
+  --green:#10b981; --green-soft:rgba(16,185,129,.14); --green-line:rgba(16,185,129,.45);
+  --amber:#f59e0b; --amber-soft:rgba(245,158,11,.14); --amber-line:rgba(245,158,11,.45);
+  --red:#ef4444; --red-soft:rgba(239,68,68,.14); --red-line:rgba(239,68,68,.45);
+  --blue:#3b82f6; --violet:#8b5cf6;
+  --spade:#f8fafc; --heart:#ef4444; --diamond:#3b82f6; --club:#22c55e;
+  --radius:14px; --radius-sm:9px;
+  --font:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  min-height:100vh; background:
+    radial-gradient(1100px 520px at 82% -10%, rgba(16,185,129,.10), transparent 60%),
+    radial-gradient(900px 480px at -10% 0%, rgba(59,130,246,.08), transparent 55%),
+    var(--bg);
+  color:var(--text); font-family:var(--font); font-size:14px; line-height:1.45;
+  -webkit-font-smoothing:antialiased;
+}
+button,input,select{font-family:inherit;font-size:inherit;color:inherit}
+button{cursor:pointer}
+kbd{
+  font-family:var(--mono); font-size:10.5px; padding:1px 5px; border-radius:5px;
+  background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.14); color:inherit; opacity:.85;
+}
+code{font-family:var(--mono); font-size:12px; background:rgba(255,255,255,.06); padding:1px 5px; border-radius:5px; color:#c7d2e3}
+[hidden]{display:none !important}
+
+/* ---------- Top bar ---------- */
+.topbar{
+  display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap;
+  padding:16px 24px 10px; max-width:1480px; margin:0 auto;
+}
+.brand{display:flex; align-items:center; gap:13px}
+.brand-mark{
+  width:44px; height:44px; border-radius:12px; display:grid; place-items:center; font-size:24px;
+  background:linear-gradient(150deg,#1c2230,#12151c); border:1px solid var(--border);
+  color:var(--green); box-shadow:0 8px 24px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.05);
+}
+.brand h1{margin:0; font-size:19px; letter-spacing:.06em; font-weight:800}
+.brand h1 span{color:var(--green); font-weight:700; letter-spacing:.02em}
+.tagline{margin:2px 0 0; color:var(--muted); font-size:12px}
+.topbar-meta{display:flex; gap:8px; flex-wrap:wrap}
+.pill{
+  padding:5px 11px; border-radius:999px; font-size:12px; font-weight:600; border:1px solid var(--border);
+  background:var(--panel); white-space:nowrap;
+}
+.pill:first-child{color:var(--green); border-color:var(--green-line); background:var(--green-soft)}
+.pill-dim{color:var(--muted); font-weight:500}
+
+/* ---------- Layout ---------- */
+.layout{
+  display:grid; grid-template-columns:minmax(390px,470px) minmax(0,1fr); gap:16px;
+  padding:8px 24px 0; max-width:1480px; margin:0 auto; align-items:start;
+}
+.panel{
+  background:linear-gradient(180deg, rgba(255,255,255,.018), transparent 90px), var(--panel);
+  border:1px solid var(--border); border-radius:var(--radius); padding:18px;
+  box-shadow:0 14px 38px rgba(0,0,0,.28);
+}
+.panel-head{display:flex; align-items:baseline; justify-content:space-between; gap:10px; margin-bottom:12px}
+.panel-head h2{margin:0; font-size:13px; text-transform:uppercase; letter-spacing:.12em; color:#cbd5e1; font-weight:700}
+.hint{color:var(--faint); font-size:11.5px}
+.help{margin:6px 0 0; color:var(--muted); font-size:12px}
+.field-label{display:block; font-size:11.5px; text-transform:uppercase; letter-spacing:.09em; color:var(--muted); font-weight:700; margin-bottom:5px}
+
+/* ---------- Inputs ---------- */
+input[type=text],input[type=number],select{
+  width:100%; background:var(--bg-2); border:1px solid var(--border); border-radius:var(--radius-sm);
+  padding:9px 11px; color:var(--text); outline:none; transition:border-color .12s, box-shadow .12s;
+}
+input[type=text]:focus,input[type=number]:focus,select:focus{border-color:var(--green); box-shadow:0 0 0 3px rgba(16,185,129,.16)}
+input[type=number]{font-family:var(--mono); font-variant-numeric:tabular-nums}
+select{appearance:none; background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%); background-position:calc(100% - 16px) 50%,calc(100% - 11px) 50%; background-size:5px 5px,5px 5px; background-repeat:no-repeat; padding-right:30px}
+select option{background:#12151c; color:var(--text)}
+.field{margin-bottom:0}
+.fast-row{display:flex; gap:8px}
+.fast-row input{font-family:var(--mono); font-size:15px; letter-spacing:.02em; padding:11px 12px}
+.fast-row input::placeholder{color:var(--faint)}
+
+/* ---------- Buttons ---------- */
+.btn{
+  border:1px solid var(--border); background:var(--panel-2); color:var(--text); border-radius:var(--radius-sm);
+  padding:9px 13px; font-weight:650; font-size:13px; transition:transform .05s, background .12s, border-color .12s, box-shadow .12s;
+  display:inline-flex; align-items:center; justify-content:center; gap:7px; white-space:nowrap;
+}
+.btn:hover{border-color:#3a4458; background:var(--panel-3)}
+.btn:active{transform:translateY(1px)}
+.btn:focus-visible{outline:2px solid var(--green); outline-offset:2px}
+.btn-primary{background:linear-gradient(180deg,#14c98c,#0ea472); border-color:#0f9f70; color:#04140e; font-weight:800; box-shadow:0 6px 18px rgba(16,185,129,.25)}
+.btn-primary:hover{background:linear-gradient(180deg,#19d897,#10ad79); border-color:#17b680}
+.btn-primary kbd{background:rgba(0,0,0,.16); border-color:rgba(0,0,0,.2); color:#04140e}
+.btn-ghost{background:transparent; border-color:var(--border-soft); color:var(--muted)}
+.btn-ghost:hover{color:var(--text); background:var(--panel-2); border-color:var(--border)}
+.btn-xs{padding:4px 8px; font-size:11.5px; border-radius:7px; font-weight:600}
+.btn-win{background:var(--green-soft); border-color:var(--green-line); color:#6ee7b7; font-weight:750; flex:1}
+.btn-win:hover{background:rgba(16,185,129,.22)}
+.btn-loss{background:var(--red-soft); border-color:var(--red-line); color:#fca5a5; font-weight:750; flex:1}
+.btn-loss:hover{background:rgba(239,68,68,.22)}
+.btn.needs-calc{animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.45)} 50%{box-shadow:0 0 0 6px rgba(16,185,129,0)}}
+
+/* ---------- Zones & slots ---------- */
+.zones{display:grid; gap:11px; margin:14px 0 12px}
+.zone{background:var(--bg-2); border:1px solid var(--border-soft); border-radius:11px; padding:10px 11px 11px}
+.zone-head{display:flex; align-items:center; gap:8px; margin-bottom:8px; min-height:24px; flex-wrap:wrap}
+.zone-title{font-size:11.5px; text-transform:uppercase; letter-spacing:.1em; font-weight:800; color:#cbd5e1}
+.zone-sub{font-size:11.5px; color:var(--muted)}
+.zone-actions{margin-left:auto; display:flex; gap:6px}
+.slots{display:flex; gap:8px; flex-wrap:wrap}
+.slot{
+  position:relative; width:52px; height:68px; border-radius:9px; border:1.5px dashed #313a4c;
+  background:rgba(255,255,255,.015); color:var(--faint); display:flex; flex-direction:column;
+  align-items:center; justify-content:center; gap:1px; padding:0; transition:border-color .12s, box-shadow .12s, transform .05s, background .12s;
+}
+.slot:hover{border-color:#48546b; background:rgba(255,255,255,.035)}
+.slot .slot-idx{font-size:10px; font-weight:700; letter-spacing:.08em; text-transform:uppercase}
+.slot.filled{
+  border-style:solid; border-color:#3a4458; background:linear-gradient(165deg,#f4f6fb,#d9deea); color:#0f1115;
+  box-shadow:0 5px 14px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.8);
+}
+.slot.filled .slot-rank{font-size:21px; font-weight:850; line-height:1; letter-spacing:-.02em}
+.slot.filled .slot-suit{font-size:15px; line-height:1; margin-top:1px}
+.slot.filled.s-suit{color:#1b2230}
+.slot.filled.h-suit{color:#dc2626}
+.slot.filled.d-suit{color:#2563eb}
+.slot.filled.c-suit{color:#15803d}
+.slot.active{border-color:var(--green); box-shadow:0 0 0 3px rgba(16,185,129,.22)}
+.slot.active:not(.filled){background:rgba(16,185,129,.07); color:#6ee7b7; border-style:solid}
+.slot .slot-x{
+  position:absolute; top:-6px; right:-6px; width:18px; height:18px; border-radius:50%;
+  background:var(--red); color:#fff; font-size:12px; font-weight:800; line-height:18px; text-align:center;
+  opacity:0; transform:scale(.7); transition:opacity .1s, transform .1s; display:none;
+}
+.slot.active.filled .slot-x{display:block; opacity:1; transform:scale(1)}
+.slot.empty-jump{cursor:pointer}
+
+/* ---------- Card matrix ---------- */
+.deck-wrap{background:var(--bg-2); border:1px solid var(--border-soft); border-radius:11px; padding:10px 11px 11px; margin-bottom:13px}
+.deck-head{display:flex; align-items:baseline; justify-content:space-between; gap:8px; flex-wrap:wrap}
+.deck-head .help{margin:0 0 7px}
+.deck-head .field-label{margin-bottom:7px}
+.card-matrix{display:grid; grid-template-columns:repeat(13,minmax(0,1fr)); gap:4px}
+.card-btn{
+  position:relative; padding:5px 0 4px; border-radius:6px; border:1px solid #2c3444; background:#141821;
+  display:flex; flex-direction:column; align-items:center; justify-content:center; gap:0; line-height:1.1;
+  transition:background .1s, border-color .1s, transform .05s, opacity .1s; min-height:38px;
+}
+.card-btn .cr{font-size:12.5px; font-weight:800; letter-spacing:-.01em}
+.card-btn .cs{font-size:11px; margin-top:1px}
+.card-btn.s-suit .cr,.card-btn.s-suit .cs{color:var(--spade)}
+.card-btn.h-suit .cr,.card-btn.h-suit .cs{color:var(--heart)}
+.card-btn.d-suit .cr,.card-btn.d-suit .cs{color:var(--diamond)}
+.card-btn.c-suit .cr,.card-btn.c-suit .cs{color:var(--club)}
+.card-btn:hover:not(:disabled){background:#1c2230; border-color:#48546b; transform:translateY(-1px)}
+.card-btn:focus-visible{outline:2px solid var(--green); outline-offset:1px}
+.card-btn:disabled,.card-btn.used{
+  opacity:.2; cursor:not-allowed; filter:grayscale(.7); border-style:dashed; background:#10131a;
+}
+.card-btn.used::after{
+  content:"✓"; position:absolute; top:1px; right:2px; font-size:8px; color:var(--green); opacity:.9; filter:none;
+}
+.grid-2{display:grid; grid-template-columns:1fr 1fr; gap:11px; margin-bottom:12px}
+.stepper{display:flex; gap:5px}
+.stepper input{text-align:center; padding-left:4px; padding-right:4px}
+.btn-step{width:34px; padding:0; flex:0 0 34px; font-size:17px; font-weight:700; color:var(--muted)}
+.field .help{margin-top:5px}
+
+/* ---------- Error banner / toast ---------- */
+.banner{margin-top:12px; padding:10px 12px; border-radius:10px; font-size:13px; font-weight:600; border:1px solid transparent}
+.banner-error{background:var(--red-soft); border-color:var(--red-line); color:#fecaca}
+.feedback{margin-top:10px; padding:8px 11px; border-radius:9px; font-size:12.5px; font-weight:650; border:1px solid transparent}
+.feedback.ok{background:var(--green-soft); border-color:var(--green-line); color:#a7f3d0}
+.feedback.err{background:var(--red-soft); border-color:var(--red-line); color:#fecaca}
+.toast{
+  position:fixed; right:20px; bottom:20px; z-index:60; max-width:360px; padding:11px 15px; border-radius:11px;
+  background:#1c2230; border:1px solid var(--border); box-shadow:0 18px 40px rgba(0,0,0,.5); font-weight:600; font-size:13px;
+  animation:toastIn .18s ease-out;
+}
+.toast.ok{border-color:var(--green-line); color:#a7f3d0}
+.toast.err{border-color:var(--red-line); color:#fecaca}
+@keyframes toastIn{from{opacity:0; transform:translateY(8px)} to{opacity:1; transform:none}}
+
+/* ---------- Right panel: results ---------- */
+.panel-right{padding:20px 22px 22px; min-height:100%}
+.result-head{display:flex; justify-content:space-between; align-items:flex-start; gap:16px; flex-wrap:wrap}
+.eyebrow{font-size:11px; text-transform:uppercase; letter-spacing:.13em; color:var(--muted); font-weight:750}
+.equity-big{display:flex; align-items:baseline; gap:4px; font-family:var(--mono); font-weight:800; line-height:1.05; margin-top:4px; font-variant-numeric:tabular-nums}
+.equity-big #equityBig{font-size:58px; letter-spacing:-.04em; transition:color .2s}
+.equity-big .pct{font-size:26px; color:var(--muted); font-weight:700}
+.equity-sub{color:var(--muted); font-size:12.5px; margin-top:2px}
+.equity-sub .dot{margin:0 5px; color:var(--faint)}
+.equity-sub strong{color:var(--text); font-family:var(--mono); font-weight:700}
+.verdict-wrap{display:flex; flex-direction:column; align-items:flex-end; gap:7px; padding-top:2px}
+.verdict-badge{
+  display:inline-flex; align-items:center; gap:8px; padding:9px 16px; border-radius:999px; font-weight:800; font-size:15px;
+  letter-spacing:.01em; border:1px solid var(--border); background:var(--panel-2); color:var(--muted); white-space:nowrap;
+  transition:background .15s, color .15s, border-color .15s;
+}
+.verdict-badge::before{content:""; width:8px; height:8px; border-radius:50%; background:currentColor; opacity:.9}
+.verdict-badge.plus_ev,.verdict-badge.free{background:var(--green-soft); border-color:var(--green-line); color:#34d399}
+.verdict-badge.marginal{background:var(--amber-soft); border-color:var(--amber-line); color:#fbbf24}
+.verdict-badge.minus_ev{background:var(--red-soft); border-color:var(--red-line); color:#f87171}
+.ev-line,.req-line{font-size:12.5px; color:var(--muted)}
+.ev-line strong,.req-line strong{font-family:var(--mono); font-size:14px; color:var(--text); font-variant-numeric:tabular-nums}
+.ev-line strong.pos{color:#34d399}.ev-line strong.neg{color:#f87171}
+
+.equity-bar-wrap{margin:20px 0 18px; background:var(--bg-2); border:1px solid var(--border-soft); border-radius:12px; padding:12px 14px 10px}
+.equity-bar-head{display:flex; justify-content:space-between; font-size:11.5px; color:var(--muted); font-weight:650; margin-bottom:9px; gap:10px}
+.equity-bar-head span:last-child{font-family:var(--mono); color:var(--text)}
+.equity-bar{position:relative; height:22px; margin-top:24px; border-radius:8px; background:#0c0f14; border:1px solid #232a38; overflow:visible}
+.equity-fill{
+  height:100%; width:0%; border-radius:7px 0 0 7px; transition:width .35s cubic-bezier(.2,.8,.2,1), background .2s;
+  background:linear-gradient(90deg, rgba(16,185,129,.55), var(--green)); min-width:2px;
+}
+.equity-fill.plus_ev,.equity-fill.free{background:linear-gradient(90deg, rgba(16,185,129,.5), #10b981)}
+.equity-fill.marginal{background:linear-gradient(90deg, rgba(245,158,11,.5), #f59e0b)}
+.equity-fill.minus_ev{background:linear-gradient(90deg, rgba(239,68,68,.5), #ef4444)}
+.equity-fill.neutral{background:linear-gradient(90deg, rgba(139,149,167,.35), #64748b)}
+.required-marker{position:absolute; top:-5px; bottom:-5px; left:0%; width:2px; background:#fbbf24; border-radius:2px; transition:left .35s cubic-bezier(.2,.8,.2,1); box-shadow:0 0 0 2px rgba(245,158,11,.18)}
+.required-marker span{
+  position:absolute; top:-19px; left:50%; transform:translateX(-50%); font-size:9.5px; font-weight:800; letter-spacing:.08em;
+  color:#fbbf24; background:#1a1c22; padding:1px 5px; border-radius:4px; border:1px solid var(--amber-line); white-space:nowrap;
+}
+.equity-legend{display:flex; justify-content:space-between; margin-top:8px; font-size:11px; color:var(--faint); font-family:var(--mono)}
+.equity-legend span:nth-child(2){color:#fbbf24}
+
+/* ---------- Playbook ---------- */
+.playbook{
+  position:relative; border-radius:13px; padding:16px 17px 15px; background:
+    linear-gradient(135deg, rgba(16,185,129,.11), rgba(16,185,129,.02) 40%, transparent 70%), var(--bg-2);
+  border:1px solid var(--green-line); box-shadow:inset 0 1px 0 rgba(255,255,255,.04), 0 10px 26px rgba(0,0,0,.22);
+  overflow:hidden;
+}
+.playbook::before{content:""; position:absolute; left:0; top:0; bottom:0; width:4px; background:linear-gradient(180deg,#34d399,#10b981)}
+.playbook.tier-strong{border-color:rgba(52,211,153,.38)}
+.playbook.tier-medium{background:linear-gradient(135deg, rgba(245,158,11,.10), rgba(245,158,11,.02) 40%, transparent 70%), var(--bg-2); border-color:var(--amber-line)}
+.playbook.tier-medium::before{background:linear-gradient(180deg,#fbbf24,#f59e0b)}
+.playbook.tier-weak{background:linear-gradient(135deg, rgba(239,68,68,.09), rgba(239,68,68,.02) 40%, transparent 70%), var(--bg-2); border-color:var(--red-line)}
+.playbook.tier-weak::before{background:linear-gradient(180deg,#f87171,#ef4444)}
+.playbook-head{display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:12px}
+.playbook-head h3{margin:3px 0 0; font-size:19px; font-weight:800; letter-spacing:-.01em}
+.tier-chip{
+  font-size:10.5px; font-weight:800; letter-spacing:.09em; text-transform:uppercase; padding:5px 9px; border-radius:7px;
+  border:1px solid var(--green-line); background:var(--green-soft); color:#6ee7b7; white-space:nowrap;
+}
+.tier-chip.tier-medium{border-color:var(--amber-line); background:var(--amber-soft); color:#fcd34d}
+.tier-chip.tier-weak{border-color:var(--red-line); background:var(--red-soft); color:#fca5a5}
+.tier-chip.tier-none{border-color:var(--border); background:var(--panel-2); color:var(--muted)}
+.playbook-grid{display:grid; grid-template-columns:1.5fr .8fr 1fr; gap:9px; margin-bottom:11px}
+.stat{background:rgba(10,12,16,.5); border:1px solid var(--border-soft); border-radius:9px; padding:9px 11px; min-width:0}
+.stat-label{display:block; font-size:10px; text-transform:uppercase; letter-spacing:.11em; color:var(--muted); font-weight:750; margin-bottom:3px}
+.stat strong{display:block; font-size:14px; font-weight:750; letter-spacing:-.005em; line-height:1.3}
+.stat-action strong{font-size:16px; color:#f3f6fb}
+.reasoning{margin:0; padding:10px 12px; border-radius:9px; background:rgba(10,12,16,.42); border:1px dashed var(--border-soft); font-size:13.5px; color:#d5dce8; line-height:1.5}
+.reasoning .stat-label{margin-bottom:2px; font-size:9.5px}
+.result-meta{display:flex; gap:8px; flex-wrap:wrap; margin-top:12px}
+.meta-chip{font-size:11.5px; color:var(--muted); background:var(--bg-2); border:1px solid var(--border-soft); padding:5px 10px; border-radius:8px}
+.meta-chip strong{color:#dbe3f0; font-weight:650}
+.meta-chip strong.mono{font-family:var(--mono)}
+
+/* ---------- Bottom ---------- */
+.bottom{
+  display:grid; grid-template-columns:minmax(340px,430px) minmax(0,1fr); gap:16px;
+  padding:16px 24px 8px; max-width:1480px; margin:0 auto; align-items:start;
+}
+.subhead{margin:16px 0 8px; font-size:11.5px; text-transform:uppercase; letter-spacing:.11em; color:var(--muted); font-weight:750}
+.log-controls{display:flex; gap:9px; align-items:flex-end; flex-wrap:wrap}
+.log-controls .field{flex:0 0 108px}
+.log-controls .btn{height:38px}
+.recent-hands{display:flex; flex-direction:column; gap:6px; max-height:228px; overflow-y:auto; padding-right:3px}
+.recent-hands::-webkit-scrollbar{width:6px}
+.recent-hands::-webkit-scrollbar-thumb{background:#2b3344; border-radius:99px}
+.hand-row{
+  display:flex; align-items:center; gap:8px; background:var(--bg-2); border:1px solid var(--border-soft);
+  border-radius:9px; padding:7px 9px; font-size:12px; animation:rowIn .18s ease-out;
+}
+@keyframes rowIn{from{opacity:0; transform:translateY(-4px)} to{opacity:1; transform:none}}
+.hand-row .hand-cards{font-family:var(--mono); font-weight:750; font-size:12px; white-space:nowrap; letter-spacing:.01em}
+.hand-row .hand-cards .plus{color:var(--faint); margin:0 3px; font-weight:500}
+.hand-row .hand-bot{color:var(--muted); font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:1}
+.hand-row .hand-res{font-size:10.5px; font-weight:800; padding:2px 6px; border-radius:5px; text-transform:uppercase; letter-spacing:.06em}
+.hand-row .hand-res.win{background:var(--green-soft); color:#6ee7b7}
+.hand-row .hand-res.loss{background:var(--red-soft); color:#fca5a5}
+.hand-row .hand-bb{font-family:var(--mono); font-weight:750; font-variant-numeric:tabular-nums; min-width:56px; text-align:right}
+.pos{color:#34d399}.neg{color:#f87171}.zero{color:var(--muted)}
+.empty-state{color:var(--faint); font-size:12.5px; padding:14px 10px; text-align:center; border:1px dashed var(--border-soft); border-radius:10px}
+
+.leaks-panel .table-wrap{overflow-x:auto}
+.leak-table{width:100%; border-collapse:collapse; font-size:13px}
+.leak-table th{
+  text-align:right; font-size:10.5px; text-transform:uppercase; letter-spacing:.1em; color:var(--muted); font-weight:750;
+  padding:0 10px 8px; border-bottom:1px solid var(--border); white-space:nowrap;
+}
+.leak-table th:first-child{text-align:left; padding-left:8px}
+.leak-table td{padding:9px 10px; border-bottom:1px solid var(--border-soft); text-align:right; font-family:var(--mono); font-variant-numeric:tabular-nums; white-space:nowrap}
+.leak-table tr:last-child td{border-bottom:0}
+.leak-table td:first-child{text-align:left; font-family:var(--font); padding-left:8px}
+.leak-table tbody tr{transition:background .12s}
+.leak-table tbody tr:hover{background:rgba(255,255,255,.025)}
+.leak-table tbody tr.current{background:rgba(16,185,129,.07); box-shadow:inset 2px 0 0 var(--green)}
+.arch-cell{display:flex; align-items:center; gap:9px}
+.arch-dot{width:9px; height:9px; border-radius:50%; flex:0 0 9px; box-shadow:0 0 0 3px rgba(255,255,255,.05)}
+.arch-dot.nit{background:#60a5fa}.arch-dot.calling_station{background:#f59e0b}.arch-dot.tag{background:#a78bfa}.arch-dot.lag{background:#f87171}.arch-dot.trapper{background:#34d399}
+.arch-cell strong{display:block; font-weight:700; font-size:13px; line-height:1.2}
+.arch-cell small{display:block; color:var(--faint); font-size:11px; line-height:1.25}
+.bb-cell{display:flex; flex-direction:column; align-items:flex-end; gap:3px}
+.leak-bar{width:74px; height:4px; border-radius:99px; background:#232a38; overflow:hidden; position:relative}
+.leak-bar span{position:absolute; top:0; bottom:0; border-radius:99px}
+.leak-bar span.pos{left:50%; background:linear-gradient(90deg,#059669,#34d399); width:0}
+.leak-bar span.neg{right:50%; background:linear-gradient(270deg,#dc2626,#f87171); width:0}
+.leak-bar span.zero{left:50%; width:0}
+.footer{max-width:1480px; margin:0 auto; padding:10px 24px 26px; color:var(--faint); font-size:11.5px; display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
+
+/* ---------- Responsive ---------- */
+@media (max-width:1080px){
+  .layout{grid-template-columns:1fr}
+  .bottom{grid-template-columns:1fr}
+  .equity-big #equityBig{font-size:50px}
+}
+@media (max-width:620px){
+  .topbar,.layout,.bottom,.footer{padding-left:12px; padding-right:12px}
+  .panel{padding:14px}
+  .panel-right{padding:16px}
+  .card-matrix{grid-template-columns:repeat(13,minmax(0,1fr)); gap:3px}
+  .card-btn{min-height:34px; padding:4px 0 3px}
+  .card-btn .cr{font-size:11px}.card-btn .cs{font-size:9.5px}
+  .playbook-grid{grid-template-columns:1fr 1fr}
+  .stat-action{grid-column:1 / -1}
+  .equity-big #equityBig{font-size:44px}
+  .verdict-wrap{align-items:flex-start}
+  .slot{width:48px; height:64px}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none !important; transition:none !important}}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">♠</div>
+    <div>
+      <h1>GAMBIT <span>Bot-Exploit Trainer</span></h1>
+      <p class="tagline">Monte Carlo equity · deterministic exploit playbooks · local-only hand tracker</p>
+    </div>
+  </div>
+  <div class="topbar-meta">
+    <span class="pill" id="streetPill">Flop</span>
+    <span class="pill pill-dim" id="simPill">4,000 sims</span>
+    <span class="pill pill-dim">Local · no CDN</span>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ===================== LEFT PANEL ===================== -->
+  <section class="panel panel-left" aria-label="Hand setup">
+    <div class="panel-head">
+      <h2>Hand Setup</h2>
+      <span class="hint">Press <kbd>/</kbd> to focus fast entry</span>
+    </div>
+
+    <label class="field-label" for="fastInput">Fast entry</label>
+    <div class="fast-row">
+      <input id="fastInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+             placeholder="Ah Kd + Qs Jh 2c" aria-label="Fast hand entry" aria-describedby="fastHelp">
+      <button id="calcBtn" class="btn btn-primary" type="button">Calculate <kbd>↵</kbd></button>
+    </div>
+    <p class="help" id="fastHelp">Hero first, then board after <code>+</code>. Example: <code>Ah Kd + Qs Jh 2c</code></p>
+
+    <div class="zones">
+      <div class="zone">
+        <div class="zone-head">
+          <span class="zone-title">Hero</span><span class="zone-sub">2 cards</span>
+        </div>
+        <div class="slots" id="heroSlots"></div>
+      </div>
+      <div class="zone">
+        <div class="zone-head">
+          <span class="zone-title">Board</span><span class="zone-sub" id="boardSub">0 / 5 · Preflop</span>
+          <span class="zone-actions">
+            <button class="btn btn-ghost btn-xs" id="clearBoardBtn" type="button">Clear board</button>
+            <button class="btn btn-ghost btn-xs" id="clearAllBtn" type="button">Clear all <kbd>Esc</kbd></button>
+          </span>
+        </div>
+        <div class="slots" id="boardSlots"></div>
+      </div>
+    </div>
+
+    <div class="deck-wrap">
+      <div class="deck-head">
+        <span class="field-label">Card matrix</span>
+        <span class="help" id="activeHint">Click a card to fill the active slot</span>
+      </div>
+      <div class="card-matrix" id="cardMatrix" role="group" aria-label="52-card picker"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="field">
+        <label class="field-label" for="opponentsInput">Opponents</label>
+        <div class="stepper">
+          <button class="btn btn-ghost btn-step" id="oppMinus" type="button" aria-label="Fewer opponents">−</button>
+          <input id="opponentsInput" type="number" min="1" max="8" step="1" value="1" inputmode="numeric">
+          <button class="btn btn-ghost btn-step" id="oppPlus" type="button" aria-label="More opponents">+</button>
+        </div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="iterationsInput">Monte Carlo sims</label>
+        <select id="iterationsInput">
+          <option value="2000">2,000 · instant</option>
+          <option value="4000" selected>4,000 · default</option>
+          <option value="8000">8,000 · sharp</option>
+          <option value="12000">12,000 · precise</option>
+        </select>
+      </div>
+      <div class="field">
+        <label class="field-label" for="potInput">Pot (bb)</label>
+        <input id="potInput" type="number" min="0" step="0.5" value="100" inputmode="decimal">
+      </div>
+      <div class="field">
+        <label class="field-label" for="toCallInput">Bet to call (bb)</label>
+        <input id="toCallInput" type="number" min="0" step="0.5" value="50" inputmode="decimal">
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="botSelect">Bot archetype</label>
+      <select id="botSelect"></select>
+      <p class="help" id="botTagline">Loading archetypes…</p>
+    </div>
+
+    <div id="errorBanner" class="banner banner-error" role="alert" hidden></div>
+  </section>
+
+  <!-- ===================== RIGHT PANEL ===================== -->
+  <section class="panel panel-right" aria-label="Equity results">
+    <div class="result-head">
+      <div>
+        <div class="eyebrow" id="resultEyebrow">Awaiting calculation</div>
+        <div class="equity-big"><span id="equityBig">--.-</span><span class="pct">%</span></div>
+        <div class="equity-sub">Your equity <span class="dot">·</span> <span id="winTieLine">Win —% · Tie —%</span></div>
+      </div>
+      <div class="verdict-wrap">
+        <span class="verdict-badge" id="verdictBadge" aria-live="polite">—</span>
+        <div class="ev-line">EV of call <strong id="evValue">—</strong> bb</div>
+        <div class="req-line">Required equity <strong id="reqEquityValue">—</strong>%</div>
+      </div>
+    </div>
+
+    <div class="equity-bar-wrap">
+      <div class="equity-bar-head">
+        <span>Equity vs. required equity</span>
+        <span id="barDelta">—</span>
+      </div>
+      <div class="equity-bar" id="equityBar" role="img" aria-label="Equity versus required equity">
+        <div class="equity-fill neutral" id="equityFill"></div>
+        <div class="required-marker" id="requiredMarker" style="left:0%"><span>REQ</span></div>
+      </div>
+      <div class="equity-legend">
+        <span id="legendEquity">Equity —%</span>
+        <span id="legendReq">Required —%</span>
+        <span>100%</span>
+      </div>
+    </div>
+
+    <div class="playbook tier-none" id="playbook">
+      <div class="playbook-head">
+        <div>
+          <span class="eyebrow">Exploit Playbook</span>
+          <h3 id="playbookTitle">Awaiting calculation</h3>
+        </div>
+        <span class="tier-chip tier-none" id="tierChip">—</span>
+      </div>
+      <div class="playbook-grid">
+        <div class="stat stat-action"><span class="stat-label">Action</span><strong id="exploitAction">—</strong></div>
+        <div class="stat"><span class="stat-label">Sizing</span><strong id="exploitSizing">—</strong></div>
+        <div class="stat"><span class="stat-label">Bluff frequency</span><strong id="exploitBluff">—</strong></div>
+      </div>
+      <p class="reasoning"><span class="stat-label">Reasoning</span><span id="exploitReasoning">Run a calculation to load the exploit.</span></p>
+      <div class="result-meta">
+        <span class="meta-chip">Street <strong id="metaStreet">—</strong></span>
+        <span class="meta-chip">Tier <strong id="metaTier">—</strong></span>
+        <span class="meta-chip">Win / Tie / Loss <strong class="mono" id="metaWtl">—</strong></span>
+        <span class="meta-chip">Sims <strong class="mono" id="metaSims">—</strong></span>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ===================== BOTTOM BAR ===================== -->
+<section class="bottom">
+  <div class="panel log-panel" aria-label="Log a hand">
+    <div class="panel-head">
+      <h2>Log Hand</h2>
+      <span class="hint"><kbd>Alt</kbd>+<kbd>W</kbd> win · <kbd>Alt</kbd>+<kbd>L</kbd> loss</span>
+    </div>
+    <div class="log-controls">
+      <div class="field">
+        <label class="field-label" for="bbDeltaInput">BB delta</label>
+        <input id="bbDeltaInput" type="number" step="0.5" value="0" inputmode="decimal">
+      </div>
+      <button id="logWinBtn" class="btn btn-win" type="button">Log Win</button>
+      <button id="logLossBtn" class="btn btn-loss" type="button">Log Loss</button>
+    </div>
+    <p class="help">Logs the current hero, board and bot archetype. The sign of BB delta is set automatically from the result (pre-filled from EV after each calculation).</p>
+    <div id="logFeedback" class="feedback" hidden></div>
+    <h3 class="subhead">Recent hands <span class="hint" id="recentCount"></span></h3>
+    <div id="recentHands" class="recent-hands"><div class="empty-state">Loading hand history…</div></div>
+  </div>
+
+  <div class="panel leaks-panel" aria-label="Bot leak breakdown">
+    <div class="panel-head">
+      <h2>Bot Leak Breakdown</h2>
+      <span class="hint" id="leakSummary">0 hands logged</span>
+    </div>
+    <div class="table-wrap">
+      <table class="leak-table">
+        <thead>
+          <tr><th>Archetype</th><th>Hands</th><th>Win rate</th><th>BB / hand</th><th>Total BB</th></tr>
+        </thead>
+        <tbody id="leakBody"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<footer class="footer">
+  <span>Gambit Bot-Exploit Trainer — runs entirely on localhost:5000. Monte Carlo results are estimates; exploit advice is a deterministic heuristic, not a guarantee.</span>
+  <span><kbd>Enter</kbd> calculate · <kbd>/</kbd> fast entry · <kbd>Esc</kbd> clear all</span>
+</footer>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+(() => {
+'use strict';
+
+/* ======================================================================
+   CONSTANTS & STATE
+   ====================================================================== */
+const RANKS = ['A','K','Q','J','T','9','8','7','6','5','4','3','2'];
+const SUITS = [
+  { code:'s', symbol:'♠', name:'Spades' },
+  { code:'h', symbol:'♥', name:'Hearts' },
+  { code:'d', symbol:'♦', name:'Diamonds' },
+  { code:'c', symbol:'♣', name:'Clubs' },
+];
+const SUIT_BY_CODE = Object.fromEntries(SUITS.map(s => [s.code, s]));
+const SUIT_COLOR = { s:'#f8fafc', h:'#ef4444', d:'#3b82f6', c:'#22c55e' };
+const CARD_RE = /^[2-9TJQKA][shdc]$/;
+
+const BOT_ORDER = ['nit','calling_station','tag','lag','trapper'];
+const FALLBACK_ARCHETYPES = {
+  nit:             { label:'Nit',             style:'Tight-Passive',               tagline:'Overfolds; only continues with premiums and overfolds to turn/river raises.' },
+  calling_station: { label:'Calling Station', style:'Loose-Passive',               tagline:'Over-calls with weak pairs and draws; never fold them out — value bet relentlessly.' },
+  tag:             { label:'TAG',             style:'Tight-Aggressive',            tagline:'Balanced and competent; attack capped check-back ranges and respect 3-bets.' },
+  lag:             { label:'LAG',             style:'Loose-Aggressive / Maniac',   tagline:'Over-bluffs and barrels wide; trap strong hands, call down lighter, let them hang themselves.' },
+  trapper:         { label:'Trapper',         style:'Slow-Player',                 tagline:'Slow-plays monsters and check-raises dry boards; pot-control medium hands and beware sudden raises.' },
+};
+const STREET_BY_BOARD = { 0:'Preflop', 3:'Flop', 4:'Turn', 5:'River' };
+const TIER_LABEL = {
+  nutted: 'Nutted · ≥75%',
+  strong: 'Strong · 55–74%',
+  medium: 'Medium / Draw · 35–54%',
+  weak:   'Weak · <35%',
+};
+
+const state = {
+  hero: ['Ah', 'Kd'],
+  board: ['Qs', 'Jh', '2c', null, null],
+  active: null,                 // { zone:'hero'|'board', index:number }
+  archetypes: FALLBACK_ARCHETYPES,
+  botTypes: BOT_ORDER.slice(),
+  lastResult: null,
+  lastStats: null,
+  hands: [],
+  calcSeq: 0,                   // guards against out-of-order responses
+  toastTimer: null,
+};
+
+/* ======================================================================
+   DOM REFERENCES
+   ====================================================================== */
+const $ = (id) => document.getElementById(id);
+const el = {
+  fastInput: $('fastInput'), calcBtn: $('calcBtn'), errorBanner: $('errorBanner'),
+  heroSlots: $('heroSlots'), boardSlots: $('boardSlots'), boardSub: $('boardSub'),
+  clearBoardBtn: $('clearBoardBtn'), clearAllBtn: $('clearAllBtn'),
+  cardMatrix: $('cardMatrix'), activeHint: $('activeHint'),
+  opponentsInput: $('opponentsInput'), oppMinus: $('oppMinus'), oppPlus: $('oppPlus'),
+  iterationsInput: $('iterationsInput'), potInput: $('potInput'), toCallInput: $('toCallInput'),
+  botSelect: $('botSelect'), botTagline: $('botTagline'),
+  streetPill: $('streetPill'), simPill: $('simPill'),
+  resultEyebrow: $('resultEyebrow'), equityBig: $('equityBig'), winTieLine: $('winTieLine'),
+  verdictBadge: $('verdictBadge'), evValue: $('evValue'), reqEquityValue: $('reqEquityValue'),
+  barDelta: $('barDelta'), equityBar: $('equityBar'), equityFill: $('equityFill'), requiredMarker: $('requiredMarker'),
+  legendEquity: $('legendEquity'), legendReq: $('legendReq'),
+  playbook: $('playbook'), playbookTitle: $('playbookTitle'), tierChip: $('tierChip'),
+  exploitAction: $('exploitAction'), exploitSizing: $('exploitSizing'), exploitBluff: $('exploitBluff'),
+  exploitReasoning: $('exploitReasoning'), metaStreet: $('metaStreet'), metaTier: $('metaTier'),
+  metaWtl: $('metaWtl'), metaSims: $('metaSims'),
+  bbDeltaInput: $('bbDeltaInput'), logWinBtn: $('logWinBtn'), logLossBtn: $('logLossBtn'),
+  logFeedback: $('logFeedback'), recentHands: $('recentHands'), recentCount: $('recentCount'),
+  leakBody: $('leakBody'), leakSummary: $('leakSummary'), toast: $('toast'),
+};
+
+/* ======================================================================
+   SMALL HELPERS
+   ====================================================================== */
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const fmtInt = (n) => Number(n).toLocaleString('en-US');
+const fmtFixed = (n, d = 2) => Number(n).toFixed(d);
+const signed = (n, d = 2) => {
+  const v = Number(n);
+  if (Math.abs(v) < 0.5 * Math.pow(10, -d)) return (0).toFixed(d);
+  return (v > 0 ? '+' : '−') + Math.abs(v).toFixed(d);
+};
+const bbClass = (v) => (Number(v) > 0.004 ? 'pos' : Number(v) < -0.004 ? 'neg' : 'zero');
+const heroCards = () => state.hero.filter(Boolean);
+const boardCards = () => state.board.filter(Boolean);
+const allSelected = () => [...heroCards(), ...boardCards()];
+const boardCount = () => boardCards().length;
+const displayCard = (card) => {
+  const s = SUIT_BY_CODE[card[1]];
+  return `<span style="color:${SUIT_COLOR[card[1]]}">${card[0]}${s ? s.symbol : ''}</span>`;
+};
+const displayCards = (cards) => cards.map(displayCard).join(' ');
+const streetLabel = (count) => STREET_BY_BOARD[count] || (count === 0 ? 'Preflop' : 'Incomplete');
+const isReady = () => state.hero.every(Boolean) && Object.prototype.hasOwnProperty.call(STREET_BY_BOARD, boardCount());
+const archetype = (id) => state.archetypes[id] || FALLBACK_ARCHETYPES[id] || { label:id, style:'', tagline:'' };
+const botLabel = (id) => archetype(id).label || id;
+
+/* ======================================================================
+   FAST TEXT INPUT PARSING  ("Ah Kd + Qs Jh 2c")
+   ====================================================================== */
+function parseFastInput(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return { hero: [], board: [] };
+  const tokens = raw.replace(/[+,;|/]/g, ' ').split(/\s+/).filter(Boolean);
+  const cards = tokens.map((t) => (t.length === 2 ? t[0].toUpperCase() + t[1].toLowerCase() : t));
+  for (const c of cards) {
+    if (!CARD_RE.test(c)) {
+      throw new Error(`Invalid card "${c}" — use rank [2-9TJQKA] + suit [shdc], e.g. Ah, Kd, Qs.`);
+    }
+  }
+  const seen = new Set();
+  for (const c of cards) {
+    const k = c.toLowerCase();
+    if (seen.has(k)) throw new Error(`Duplicate card ${c} — each card can only appear once.`);
+    seen.add(k);
+  }
+  if (cards.length < 2) throw new Error('Enter 2 hero cards first, e.g. "Ah Kd".');
+  if (cards.length > 7) throw new Error('Too many cards — 2 hero cards plus at most 5 board cards.');
+  const boardLen = cards.length - 2;
+  if (![0, 3, 4, 5].includes(boardLen)) {
+    throw new Error('Board must contain 0, 3, 4 or 5 cards (flop, turn or river).');
+  }
+  return { hero: cards.slice(0, 2), board: cards.slice(2) };
+}
+
+function applyParsedCards(parsed) {
+  state.hero = [parsed.hero[0] || null, parsed.hero[1] || null];
+  state.board = [0, 1, 2, 3, 4].map((i) => parsed.board[i] || null);
+  state.active = firstEmptySlot();
+}
+
+/* ======================================================================
+   SLOT / MATRIX STATE + RENDERING
+   ====================================================================== */
+function firstEmptySlot() {
+  for (let i = 0; i < 2; i++) if (!state.hero[i]) return { zone: 'hero', index: i };
+  for (let i = 0; i < 5; i++) if (!state.board[i]) return { zone: 'board', index: i };
+  return null;
+}
+
+function isActive(zone, index) {
+  return !!state.active && state.active.zone === zone && state.active.index === index;
+}
+
+function slotHTML(zone, index) {
+  const card = state[zone][index];
+  const active = isActive(zone, index);
+  const prefix = zone === 'hero' ? 'H' : 'B';
+  if (!card) {
+    return `<button type="button" class="slot empty${active ? ' active' : ''}" data-zone="${zone}" data-index="${index}"
+      aria-label="${zone === 'hero' ? 'Hero' : 'Board'} slot ${index + 1}, empty${active ? ', active' : ''}"
+      title="Empty slot — click to make it active"><span class="slot-idx">${prefix}${index + 1}</span></button>`;
+  }
+  const suit = SUIT_BY_CODE[card[1]];
+  const colorClass = card[1] + '-suit';
+  const activeText = active ? ' Click again to remove.' : ' Click to select for replacement.';
+  return `<button type="button" class="slot filled ${colorClass}${active ? ' active' : ''}" data-zone="${zone}" data-index="${index}"
+    aria-label="${zone === 'hero' ? 'Hero' : 'Board'} slot ${index + 1}: ${card[0]} of ${suit.name}.${activeText}"
+    title="${card}${active ? ' — click again to remove' : ' — click to select'}">
+    <span class="slot-x" aria-hidden="true">×</span>
+    <span class="slot-rank">${card[0]}</span><span class="slot-suit">${suit.symbol}</span>
+  </button>`;
+}
+
+function renderSlots() {
+  el.heroSlots.innerHTML = [0, 1].map((i) => slotHTML('hero', i)).join('');
+  el.boardSlots.innerHTML = [0, 1, 2, 3, 4].map((i) => slotHTML('board', i)).join('');
+  const count = boardCount();
+  const street = streetLabel(count);
+  el.boardSub.textContent = `${count} / 5 · ${street}`;
+  if (state.active) {
+    const zoneName = state.active.zone === 'hero' ? 'hero' : 'board';
+    const filled = !!state[state.active.zone][state.active.index];
+    el.activeHint.textContent = filled
+      ? `Click a new card to replace the highlighted ${zoneName} card`
+      : `Click a card to fill ${zoneName} slot ${state.active.index + 1}`;
+  } else {
+    el.activeHint.textContent = 'All slots full — click a slot, then a card, to replace it';
+  }
+  if (street !== 'Incomplete') el.streetPill.textContent = street;
+}
+
+function buildMatrix() {
+  const frag = document.createDocumentFragment();
+  for (const suit of SUITS) {
+    for (const rank of RANKS) {
+      const card = rank + suit.code;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `card-btn ${suit.code}-suit`;
+      btn.dataset.card = card;
+      btn.innerHTML = `<span class="cr">${rank}</span><span class="cs">${suit.symbol}</span>`;
+      frag.appendChild(btn);
+    }
+  }
+  el.cardMatrix.replaceChildren(frag);
+}
+
+function updateMatrix() {
+  const used = new Set(allSelected());
+  for (const btn of el.cardMatrix.children) {
+    const card = btn.dataset.card;
+    const isUsed = used.has(card);
+    btn.disabled = isUsed;
+    btn.classList.toggle('used', isUsed);
+    const suit = SUIT_BY_CODE[card[1]];
+    btn.title = isUsed ? `${card[0]}${suit.symbol} — already selected` : `${card[0]}${suit.symbol} — click to select`;
+    btn.setAttribute('aria-label', `${card[0]} of ${suit.name}${isUsed ? ', already selected' : ''}`);
+  }
+}
+
+function syncText() {
+  const h = heroCards();
+  const b = boardCards();
+  el.fastInput.value = h.join(' ') + (b.length ? ' + ' + b.join(' ') : '');
+  el.fastInput.classList.remove('dirty');
+}
+
+function renderAll() {
+  renderSlots();
+  updateMatrix();
+  syncText();
+}
+
+function placeCard(card) {
+  let target = state.active;
+  if (!target) target = firstEmptySlot() || { zone: 'board', index: 4 };
+  if (state[target.zone][target.index] === card) return;
+  state[target.zone][target.index] = card;
+  if (allSelected().filter((c) => c === card).length > 1) {   // safety: never duplicate
+    state[target.zone][target.index] = null;
+    return;
+  }
+  state.active = firstEmptySlot() || target;
+  afterStateChange({ autoCalc: true });
+}
+
+function handleSlotClick(zone, index) {
+  const cur = state.active;
+  if (cur && cur.zone === zone && cur.index === index) {
+    if (state[zone][index]) {              // second click on an active, filled slot -> remove it
+      state[zone][index] = null;
+      afterStateChange({ autoCalc: true });
+    }
+    return;
+  }
+  state.active = { zone, index };          // first click -> select slot
+  hideError();
+  renderSlots();
+}
+
+function clearBoard() {
+  state.board = [null, null, null, null, null];
+  state.active = firstEmptySlot() || { zone: 'board', index: 0 };
+  afterStateChange({ autoCalc: true });
+}
+
+function clearAll() {
+  state.hero = [null, null];
+  state.board = [null, null, null, null, null];
+  state.active = { zone: 'hero', index: 0 };
+  hideError();
+  hideLogFeedback();
+  renderAll();
+  resetResults();
+  setPending(true);
+  el.fastInput.focus();
+}
+
+function afterStateChange({ autoCalc = true } = {}) {
+  hideError();
+  renderAll();
+  if (isReady()) {
+    if (autoCalc) calculate();
+  } else {
+    resetResults();
+    setPending(true);
+  }
+}
+
+/* ======================================================================
+   FEEDBACK HELPERS
+   ====================================================================== */
+function showError(message) {
+  el.errorBanner.textContent = message;
+  el.errorBanner.hidden = false;
+}
+function hideError() {
+  el.errorBanner.hidden = true;
+  el.errorBanner.textContent = '';
+}
+function setPending(pending) {
+  el.calcBtn.classList.toggle('needs-calc', !!pending);
+}
+function showToast(message, type = 'ok') {
+  el.toast.textContent = message;
+  el.toast.className = `toast ${type}`;
+  el.toast.hidden = false;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => { el.toast.hidden = true; }, 2800);
+}
+function showLogFeedback(message, type) {
+  el.logFeedback.textContent = message;
+  el.logFeedback.className = `feedback ${type}`;
+  el.logFeedback.hidden = false;
+}
+function hideLogFeedback() {
+  el.logFeedback.hidden = true;
+  el.logFeedback.textContent = '';
+}
+
+/* ======================================================================
+   RESULTS RENDERING
+   ====================================================================== */
+const TONE_COLOR = { plus_ev: '#34d399', free: '#34d399', marginal: '#fbbf24', minus_ev: '#f87171' };
+
+// Place the required-equity marker and keep its floating label inside the bar bounds.
+function positionRequiredMarker(pct) {
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  el.requiredMarker.style.left = `${clamped}%`;
+  const label = el.requiredMarker.querySelector('span');
+  if (!label) return;
+  if (clamped < 7) {
+    label.style.left = '0'; label.style.transform = 'none';
+  } else if (clamped > 93) {
+    label.style.left = '100%'; label.style.transform = 'translateX(-100%)';
+  } else {
+    label.style.left = '50%'; label.style.transform = 'translateX(-50%)';
+  }
+}
+
+function resetResults() {
+  state.lastResult = null;
+  const count = boardCount();
+  el.resultEyebrow.textContent = 'Awaiting calculation';
+  el.equityBig.textContent = '--.-';
+  el.equityBig.style.color = '';
+  el.winTieLine.textContent = 'Win —% · Tie —%';
+  el.verdictBadge.textContent = '—';
+  el.verdictBadge.className = 'verdict-badge';
+  el.evValue.textContent = '—';
+  el.evValue.className = '';
+  el.reqEquityValue.textContent = '—';
+  el.barDelta.textContent = '—';
+  el.equityFill.className = 'equity-fill neutral';
+  el.equityFill.style.width = '0%';
+  positionRequiredMarker(0);
+  el.legendEquity.textContent = 'Equity —%';
+  el.legendReq.textContent = 'Required —%';
+  el.equityBar.setAttribute('aria-label', 'Equity versus required equity');
+  el.playbook.className = 'playbook tier-none';
+  el.playbookTitle.textContent = 'Awaiting calculation';
+  el.tierChip.className = 'tier-chip tier-none';
+  el.tierChip.textContent = '—';
+  el.exploitAction.textContent = '—';
+  el.exploitSizing.textContent = '—';
+  el.exploitBluff.textContent = '—';
+  el.exploitReasoning.textContent = 'Run a calculation to load the exploit.';
+  el.metaStreet.textContent = '—';
+  el.metaTier.textContent = '—';
+  el.metaWtl.textContent = '—';
+  el.metaSims.textContent = '—';
+  el.streetPill.textContent = isReady() ? streetLabel(count) : '—';
+}
+
+function renderResults(data, form) {
+  const tone = data.verdict_tone || 'marginal';
+  const tier = data.tier || 'medium';
+  const eq = Number(data.equity_pct);
+  const win = Number(data.win_pct);
+  const tie = Number(data.tie_pct);
+  const loss = Math.max(0, 100 - win - tie);
+  const req = Number(data.required_equity_pct);
+  const ev = Number(data.ev_bb);
+  const isFree = Number(form.toCall) === 0;
+  const oppLabel = Number(form.opponents) === 1 ? '1 opponent' : `${form.opponents} opponents`;
+
+  // Header
+  el.resultEyebrow.textContent = `${data.street} · vs ${oppLabel} · ${botLabel(data.bot_type)}`;
+  el.equityBig.textContent = fmtFixed(eq, 1);
+  el.equityBig.style.color = TONE_COLOR[tone] || '';
+  el.winTieLine.innerHTML = `Win <strong>${fmtFixed(win, 1)}%</strong> · Tie <strong>${fmtFixed(tie, 1)}%</strong> · Lose <strong>${fmtFixed(loss, 1)}%</strong>`;
+
+  // Verdict + EV + required
+  el.verdictBadge.textContent = data.verdict;
+  el.verdictBadge.className = `verdict-badge ${tone}`;
+  el.evValue.textContent = signed(ev, 2);
+  el.evValue.className = ev > 0.004 ? 'pos' : ev < -0.004 ? 'neg' : '';
+  el.reqEquityValue.textContent = fmtFixed(req, 1);
+
+  // Visual progress bar
+  const fillPct = Math.max(0, Math.min(100, eq));
+  const markerPct = Math.max(0, Math.min(100, req));
+  el.equityFill.className = `equity-fill ${tone}`;
+  el.equityFill.style.width = `${fillPct}%`;
+  positionRequiredMarker(markerPct);
+  el.legendEquity.textContent = `Equity ${fmtFixed(eq, 1)}%`;
+  el.legendReq.textContent = `Required ${fmtFixed(req, 1)}%`;
+  el.barDelta.textContent = isFree
+    ? 'Free check — nothing to call'
+    : `Edge ${signed(eq - req, 1)} pts vs required`;
+  el.equityBar.setAttribute('aria-label',
+    `Equity ${fmtFixed(eq, 1)} percent versus required equity ${fmtFixed(req, 1)} percent. Verdict: ${data.verdict}.`);
+
+  // Exploit playbook
+  const tierWord = tier.charAt(0).toUpperCase() + tier.slice(1);
+  el.playbook.className = `playbook tier-${tier}`;
+  el.playbookTitle.textContent = `${botLabel(data.bot_type)} · ${data.street} Exploit`;
+  el.tierChip.className = `tier-chip tier-${tier}`;
+  el.tierChip.textContent = TIER_LABEL[tier] || tierWord;
+  el.exploitAction.textContent = data.exploit.action;
+  el.exploitSizing.textContent = data.exploit.sizing;
+  el.exploitBluff.textContent = data.exploit.bluff_frequency;
+  el.exploitReasoning.textContent = data.exploit.reasoning;
+
+  // Meta chips
+  el.metaStreet.textContent = data.street;
+  el.metaTier.textContent = tierWord;
+  el.metaWtl.textContent = `${fmtFixed(win, 1)}% / ${fmtFixed(tie, 1)}% / ${fmtFixed(loss, 1)}%`;
+  el.metaSims.textContent = fmtInt(data.iterations);
+
+  // Top pills
+  el.streetPill.textContent = data.street;
+  el.simPill.textContent = `${fmtInt(data.iterations)} sims`;
+
+  // Pre-fill BB delta from EV (unless the user is currently typing in that field)
+  if (document.activeElement !== el.bbDeltaInput) {
+    el.bbDeltaInput.value = String(Math.round(ev * 100) / 100);
+  }
+}
+
+/* ======================================================================
+   EQUITY CALCULATION
+   ====================================================================== */
+function readForm() {
+  const num = (input) => (input.value.trim() === '' ? null : Number(input.value));
+  return {
+    opponents: num(el.opponentsInput),
+    pot: num(el.potInput),
+    toCall: num(el.toCallInput),
+    iterations: num(el.iterationsInput),
+    botType: el.botSelect.value,
+  };
+}
+
+function markStale() {
+  if (isReady()) setPending(true);
+}
+
+function triggerCalculate() {
+  // 1. If the fast-entry text has unparsed edits, parse it into slots first.
+  if (el.fastInput.classList.contains('dirty')) {
+    try {
+      const parsed = parseFastInput(el.fastInput.value);
+      applyParsedCards(parsed);
+      hideError();
+      renderAll();
+    } catch (err) {
+      showError(err.message);
+      el.fastInput.focus();
+      return;
+    }
+  }
+  // 2. Slots must form a valid request before we hit the API.
+  if (!isReady()) {
+    const missingHero = 2 - heroCards().length;
+    if (missingHero > 0) {
+      showError(`Select ${missingHero} more hero card${missingHero > 1 ? 's' : ''} — hero needs exactly 2 cards.`);
+    } else {
+      showError('Board must contain 0, 3, 4 or 5 cards — add or remove board cards, then calculate.');
+    }
+    setPending(true);
+    return;
+  }
+  calculate();
+}
+
+async function calculate() {
+  hideError();
+  const form = readForm();
+  const seq = ++state.calcSeq;
+  setPending(false);
+  el.calcBtn.disabled = true;
+  try {
+    const res = await fetch('/api/equity', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hero: heroCards(),
+        board: boardCards(),
+        opponents: form.opponents,
+        pot: form.pot,
+        to_call: form.toCall,
+        bot_type: form.botType,
+        iterations: form.iterations,
+      }),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) { /* non-JSON error body */ }
+    if (seq !== state.calcSeq) return;                // a newer request superseded this one
+    if (!res.ok) {
+      resetResults();
+      setPending(true);
+      showError(data.error || `Calculation failed (HTTP ${res.status}).`);
+      return;
+    }
+    state.lastResult = data;
+    renderResults(data, form);
+  } catch (err) {
+    if (seq !== state.calcSeq) return;
+    resetResults();
+    setPending(true);
+    showError('Cannot reach the local server — make sure app.py is running on port 5000.');
+  } finally {
+    if (seq === state.calcSeq) el.calcBtn.disabled = false;
+  }
+}
+
+/* ======================================================================
+   HAND LOG & BOT LEAK BREAKDOWN
+   ====================================================================== */
+function setLogButtonsDisabled(disabled) {
+  el.logWinBtn.disabled = disabled;
+  el.logLossBtn.disabled = disabled;
+}
+
+async function logHand(result) {
+  if (!isReady()) {
+    showLogFeedback('Select 2 hero cards and a valid board (0, 3, 4 or 5 cards) before logging.', 'err');
+    el.bbDeltaInput.focus();
+    return;
+  }
+  const raw = el.bbDeltaInput.value.trim();
+  const delta = raw === '' ? NaN : Number(raw);
+  if (!Number.isFinite(delta)) {
+    showLogFeedback('Enter a numeric BB delta (e.g. 12.5) before logging.', 'err');
+    el.bbDeltaInput.focus();
+    return;
+  }
+  setLogButtonsDisabled(true);
+  try {
+    const res = await fetch('/api/hands', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hero: heroCards(),
+        board: boardCards(),
+        bot_type: el.botSelect.value,
+        result,
+        bb_delta: delta,
+      }),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) { /* ignore */ }
+    if (!res.ok) {
+      showLogFeedback(data.error || `Could not log hand (HTTP ${res.status}).`, 'err');
+      return;
+    }
+    const hand = data.hand || {};
+    const label = botLabel(hand.bot_type || el.botSelect.value);
+    const msg = `${result === 'win' ? 'Win' : 'Loss'} ${signed(hand.bb_delta ?? delta, 2)} bb vs ${label}`;
+    showLogFeedback(`Logged: ${msg}.`, 'ok');
+    showToast(`Hand saved — ${msg}`, 'ok');
+    await loadHands();
+  } catch (err) {
+    showLogFeedback('Cannot reach the local server — make sure app.py is running on port 5000.', 'err');
+  } finally {
+    setLogButtonsDisabled(false);
+  }
+}
+
+async function loadHands() {
+  try {
+    const res = await fetch('/api/hands', { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to load hands');
+    state.lastStats = data;
+    renderStats(data);
+  } catch (err) {
+    el.recentHands.innerHTML = '<div class="empty-state">Could not load hand history from the local server.</div>';
+  }
+}
+
+function formatHandTime(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return sameDay ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
+}
+
+function renderStats(data) {
+  const stats = data.stats || {};
+  const overall = data.overall || { hands_played: 0, bb_per_hand: 0 };
+  const totalHands = Number(data.total_hands || 0);
+  const currentBot = el.botSelect.value;
+  const maxAbs = Math.max(0.01, ...BOT_ORDER.map((b) => Math.abs(Number((stats[b] || {}).bb_per_hand || 0))));
+
+  el.leakSummary.textContent = totalHands
+    ? `${fmtInt(totalHands)} hand${totalHands === 1 ? '' : 's'} · overall ${signed(overall.bb_per_hand, 2)} BB/hand`
+    : '0 hands logged';
+
+  el.leakBody.innerHTML = BOT_ORDER.map((bot) => {
+    const s = stats[bot] || { hands_played: 0, win_rate_pct: 0, total_bb: 0, bb_per_hand: 0 };
+    const a = archetype(bot);
+    const played = Number(s.hands_played || 0);
+    const bph = Number(s.bb_per_hand || 0);
+    const totalBb = Number(s.total_bb || 0);
+    const cls = bbClass(bph);
+    const width = played ? Math.min(50, Math.abs(bph) / maxAbs * 50) : 0;
+    const barStyle = cls === 'pos' ? `left:50%;width:${width}%` : cls === 'neg' ? `right:50%;width:${width}%` : 'left:50%;width:0';
+    return `<tr data-bot="${bot}" class="${bot === currentBot ? 'current' : ''}">
+      <td><div class="arch-cell"><span class="arch-dot ${bot}"></span><div><strong>${esc(a.label)}</strong><small>${esc(a.style)}</small></div></div></td>
+      <td>${fmtInt(played)}</td>
+      <td>${played ? fmtFixed(s.win_rate_pct, 1) + '%' : '—'}</td>
+      <td><div class="bb-cell"><span class="${cls}">${signed(bph, 2)}</span><span class="leak-bar" aria-hidden="true"><span class="${cls}" style="${barStyle}"></span></span></div></td>
+      <td class="${bbClass(totalBb)}">${signed(totalBb, 2)}</td>
+    </tr>`;
+  }).join('');
+
+  const hands = Array.isArray(data.hands) ? data.hands : [];
+  if (!hands.length) {
+    el.recentHands.innerHTML = '<div class="empty-state">No hands logged yet — log a win or loss to start tracking leaks.</div>';
+    el.recentCount.textContent = '';
+    return;
+  }
+  el.recentHands.innerHTML = hands.map((h) => {
+    const res = h.result === 'win' ? 'win' : 'loss';
+    const hero = Array.isArray(h.hero) ? h.hero : [];
+    const board = Array.isArray(h.board) ? h.board : [];
+    const time = formatHandTime(h.timestamp);
+    return `<div class="hand-row" title="${esc(h.timestamp || '')}">
+      <span class="hand-cards">${displayCards(hero)}${board.length ? `<span class="plus">+</span>${displayCards(board)}` : ''}</span>
+      <span class="hand-bot">${esc(botLabel(h.bot_type))}${time ? ` · ${esc(time)}` : ''}</span>
+      <span class="hand-res ${res}">${res === 'win' ? 'Win' : 'Loss'}</span>
+      <span class="hand-bb ${bbClass(h.bb_delta)}">${signed(h.bb_delta, 2)}</span>
+    </div>`;
+  }).join('');
+  el.recentCount.textContent = totalHands > hands.length
+    ? `showing latest ${hands.length} of ${fmtInt(totalHands)}`
+    : `${fmtInt(totalHands)} total`;
+}
+
+function markCurrentBotRow() {
+  const current = el.botSelect.value;
+  for (const row of el.leakBody.querySelectorAll('tr')) {
+    row.classList.toggle('current', row.dataset.bot === current);
+  }
+}
+
+/* ======================================================================
+   ARCHETYPE META & BOT SELECTOR
+   ====================================================================== */
+function updateBotTagline() {
+  const a = archetype(el.botSelect.value);
+  el.botTagline.textContent = `${a.label} (${a.style}) — ${a.tagline}`;
+}
+
+async function loadMeta() {
+  try {
+    const res = await fetch('/api/meta', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && Array.isArray(data.archetypes) && data.archetypes.length) {
+        const nextTypes = [];
+        const nextMap = {};
+        for (const a of data.archetypes) {
+          if (!a || !a.id) continue;
+          nextTypes.push(a.id);
+          nextMap[a.id] = a;
+        }
+        if (nextTypes.length) {
+          state.botTypes = nextTypes;
+          state.archetypes = nextMap;
+        }
+      }
+    }
+  } catch (_) { /* offline or server starting: fall back to embedded archetypes */ }
+
+  el.botSelect.innerHTML = state.botTypes.map((id) => {
+    const a = archetype(id);
+    return `<option value="${esc(id)}">${esc(a.label)} — ${esc(a.style)}</option>`;
+  }).join('');
+  el.botSelect.value = state.botTypes.includes('calling_station') ? 'calling_station' : state.botTypes[0];
+  updateBotTagline();
+}
+
+/* ======================================================================
+   EVENT WIRING
+   ====================================================================== */
+function stepOpponents(delta) {
+  const cur = Number.parseInt(el.opponentsInput.value, 10);
+  const base = Number.isFinite(cur) ? cur : 1;
+  const next = Math.max(1, Math.min(8, base + delta));
+  el.opponentsInput.value = String(next);
+  triggerCalculate();
+}
+
+function onNumberKeydown(e) {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    triggerCalculate();
+  }
+}
+
+function wireEvents() {
+  // Fast text entry
+  el.fastInput.addEventListener('input', () => {
+    el.fastInput.classList.add('dirty');
+    hideError();
+  });
+  el.fastInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      triggerCalculate();
+    }
+  });
+  el.calcBtn.addEventListener('click', triggerCalculate);
+
+  // Card matrix (native disabled buttons for already-selected cards)
+  el.cardMatrix.addEventListener('click', (e) => {
+    const btn = e.target.closest('button.card-btn');
+    if (!btn || btn.disabled) return;
+    placeCard(btn.dataset.card);
+  });
+
+  // Slots: first click selects, second click on an active filled slot removes
+  const onSlotAreaClick = (e) => {
+    const slot = e.target.closest('.slot');
+    if (!slot) return;
+    handleSlotClick(slot.dataset.zone, Number(slot.dataset.index));
+  };
+  el.heroSlots.addEventListener('click', onSlotAreaClick);
+  el.boardSlots.addEventListener('click', onSlotAreaClick);
+
+  // Quick clears
+  el.clearBoardBtn.addEventListener('click', clearBoard);
+  el.clearAllBtn.addEventListener('click', clearAll);
+
+  // Numeric / select controls
+  el.oppMinus.addEventListener('click', () => stepOpponents(-1));
+  el.oppPlus.addEventListener('click', () => stepOpponents(1));
+  el.opponentsInput.addEventListener('keydown', onNumberKeydown);
+  el.opponentsInput.addEventListener('input', markStale);
+  el.opponentsInput.addEventListener('blur', () => {
+    const n = Number.parseInt(el.opponentsInput.value, 10);
+    el.opponentsInput.value = String(Number.isFinite(n) ? Math.max(1, Math.min(8, n)) : 1);
+  });
+  el.potInput.addEventListener('keydown', onNumberKeydown);
+  el.potInput.addEventListener('input', markStale);
+  el.toCallInput.addEventListener('keydown', onNumberKeydown);
+  el.toCallInput.addEventListener('input', markStale);
+
+  el.botSelect.addEventListener('change', () => {
+    updateBotTagline();
+    markCurrentBotRow();
+    triggerCalculate();
+  });
+  el.iterationsInput.addEventListener('change', triggerCalculate);
+
+  // Hand logging
+  el.logWinBtn.addEventListener('click', () => logHand('win'));
+  el.logLossBtn.addEventListener('click', () => logHand('loss'));
+  el.bbDeltaInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); el.logWinBtn.focus(); }
+  });
+
+  // Global keyboard shortcuts
+  document.addEventListener('keydown', (e) => {
+    const t = e.target;
+    const tag = t && t.tagName ? t.tagName : '';
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable);
+
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyW' || e.code === 'KeyL')) {
+      e.preventDefault();
+      logHand(e.code === 'KeyW' ? 'win' : 'loss');
+      return;
+    }
+    if (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      el.fastInput.focus();
+      el.fastInput.select();
+      return;
+    }
+    if (e.key === 'Escape' && tag !== 'SELECT') {
+      e.preventDefault();
+      clearAll();
+    }
+  });
+}
+
+/* ======================================================================
+   BOOT
+   ====================================================================== */
+async function init() {
+  buildMatrix();
+  state.active = firstEmptySlot();
+  wireEvents();
+  await loadMeta();
+  renderAll();
+  if (isReady()) calculate();
+  loadHands();
+  el.fastInput.focus({ preventScroll: true });
+  el.fastInput.select();
+}
+
+init();
+})();
+</script>
+</body>
+</html>

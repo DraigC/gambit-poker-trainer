@@ -1,0 +1,429 @@
+"""Unit tests for autoplayer helpers (no browser needed)."""
+
+from __future__ import annotations
+
+import io
+import random
+import threading
+import time
+
+import pytest
+
+from bot.autoplayer import (
+    AutoPlayer,
+    HudPrinter,
+    HumanPointer,
+    TurnGuard,
+    build_parser,
+    execute_action,
+    format_amount,
+    main,
+)
+from bot.decision import decide
+from bot.parser import GameState, street_for_board, turn_fingerprint
+
+SELECTORS = {
+    "btn_fold": "#fold",
+    "btn_check": "#check",
+    "btn_call": "#call",
+    "btn_raise": "#raise",
+    "raise_input": "#amount",
+    "raise_confirm": "#confirm",
+}
+
+
+# ---------------------------------------------------------------------------
+# Fakes for execute_action
+# ---------------------------------------------------------------------------
+
+class FakeMouse:
+    def __init__(self, on_click=None):
+        self.moves: list[tuple] = []
+        self.clicks: list[tuple] = []
+        self._on_click = on_click
+
+    def move(self, x, y, steps=None):
+        self.moves.append((x, y, steps))
+
+    def click(self, x, y):
+        self.clicks.append((x, y))
+        if self._on_click:
+            self._on_click(x, y)
+
+
+class FakeLocator:
+    def __init__(self, name, *, visible=True, enabled=True, box=(10, 20, 100, 40), on_press=None):
+        self.name = name
+        self.visible = visible
+        self.enabled = enabled
+        self.box = box
+        self.value = ""
+        self.typed: list[str] = []
+        self.filled: list[str] = []
+        self.keys: list[str] = []
+        self.scrolled = False
+        self.waited: list[dict] = []
+        self._on_press = on_press
+
+    def scroll_into_view_if_needed(self, timeout=None):
+        self.scrolled = True
+
+    def bounding_box(self):
+        if self.box is None:
+            return None
+        x, y, w, h = self.box
+        return {"x": x, "y": y, "width": w, "height": h}
+
+    def is_visible(self):
+        return self.visible
+
+    def is_enabled(self):
+        return self.enabled
+
+    def press(self, key):
+        self.keys.append(key)
+        if self._on_press:
+            self._on_press(key)
+
+    def type(self, text, delay=None):
+        self.typed.append(text)
+        self.value += text
+
+    def fill(self, text):
+        self.filled.append(text)
+        self.value = text
+
+    def wait_for(self, state=None, timeout=None):
+        self.waited.append({"state": state, "timeout": timeout})
+        if self._on_press:
+            self._on_press("wait")
+
+
+class FakeLocatorList:
+    def __init__(self, items):
+        self._items = list(items)
+
+    def count(self):
+        return len(self._items)
+
+    def nth(self, i):
+        return self._items[i]
+
+    @property
+    def first(self):
+        if self._items:
+            return self._items[0]
+
+        class _Missing:
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+        return _Missing()
+
+
+class FakePage:
+    def __init__(self, locators=None, on_click=None):
+        self._locators = {k: list(v) for k, v in (locators or {}).items()}
+        self.mouse = FakeMouse(on_click=on_click)
+
+    def locator(self, selector):
+        return FakeLocatorList(self._locators.get(selector, []))
+
+
+def make_decision(action, amount=None):
+    return {"action": action, "amount": amount, "fingerprint": "fp-test"}
+
+
+# ---------------------------------------------------------------------------
+# TurnGuard
+# ---------------------------------------------------------------------------
+
+def test_turn_guard_remembers_fingerprints_and_bounds_history() -> None:
+    guard = TurnGuard(max_history=3)
+    assert "a" not in guard and not guard.seen("a")
+    guard.mark("a")
+    guard.mark("b")
+    guard.mark("a")  # duplicate mark is a no-op
+    assert guard.seen("a") and guard.seen("b") and len(guard) == 2
+    assert list(guard._order) == ["a", "b"]
+    guard.mark("c")
+    guard.mark("d")  # evicts "a"
+    assert not guard.seen("a") and guard.seen("d") and len(guard) == 3
+    guard.clear()
+    assert len(guard) == 0 and not guard.seen("d")
+    # empty fingerprints are ignored
+    guard.mark("")
+    assert len(guard) == 0
+
+
+def test_turn_guard_fingerprint_changes_when_state_changes() -> None:
+    guard = TurnGuard()
+    fp1 = turn_fingerprint(["Ah", "Kd"], ["Qs", "Jh", "2c"], 100, 50)
+    fp2 = turn_fingerprint(["Ah", "Kd"], ["Qs", "Jh", "2c"], 100, 50)
+    fp3 = turn_fingerprint(["Ah", "Kd"], ["Qs", "Jh", "2c", "9d"], 150, 0)
+    guard.mark(fp1)
+    assert guard.seen(fp2) and not guard.seen(fp3)
+
+
+# ---------------------------------------------------------------------------
+# Formatting + HUD
+# ---------------------------------------------------------------------------
+
+def test_format_amount() -> None:
+    assert format_amount(55.0) == "55"
+    assert format_amount(152.1) == "152.1"
+    assert format_amount(687.775) == "687.8"
+    assert format_amount(0.5) == "0.5"
+    assert format_amount(200) == "200"
+
+
+def _flop_state() -> GameState:
+    return GameState(
+        hero_cards=["Ah", "Kd"], board_cards=["Qs", "Jh", "2c"], pot=100.0, to_call=50.0,
+        available_buttons=["fold", "call", "raise"], turn_indicator_active=True, is_hero_turn=True,
+        street=street_for_board(["Qs", "Jh", "2c"]),
+        fingerprint=turn_fingerprint(["Ah", "Kd"], ["Qs", "Jh", "2c"], 100, 50),
+    )
+
+
+def _river_state() -> GameState:
+    return GameState(
+        hero_cards=["7c", "2d"], board_cards=["As", "Ks", "Qh", "9d", "4c"], pot=250.0, to_call=300.0,
+        available_buttons=["fold", "call", "raise"], turn_indicator_active=True, is_hero_turn=True,
+        street="River", fingerprint=turn_fingerprint(["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 300),
+    )
+
+
+def test_hud_printer_dry_run_lines_are_exact() -> None:
+    stream = io.StringIO()
+    printer = HudPrinter(color=False, stream=stream)
+    state = _flop_state()
+    dec = decide(state, bot_type="calling_station", iterations=2500, rng=random.Random(7))
+    printer.hud(state, dec, live=False)
+    lines = stream.getvalue().splitlines()
+    assert lines[0] == (
+        f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Eq: {dec['equity_pct']:.1f}% vs Req: {dec['required_equity_pct']:.1f}% | "
+        "Action: RAISE 55.0 (DRY-RUN)"
+    )
+    assert lines[0].startswith("[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Eq: 63.3% vs Req: 33.3% | Action: RAISE 55.0 (DRY-RUN)")
+    assert lines[1].strip() == f"vs Calling Station · Strong · 55–74% | EV +{dec['ev_bb']:.2f} bb | +EV Call"
+    assert lines[2].strip() == "Playbook: Value Bet 50%–60% Pot [Medium, 55% pot; bluff: Zero]"
+    assert lines[3].strip() == "Why: " + dec["reasoning"]
+    assert "\033[" not in stream.getvalue()
+
+    # LIVE mode + other actions (fold / none) render correctly
+    stream = io.StringIO()
+    printer = HudPrinter(color=False, stream=stream)
+    fold_dec = decide(_river_state(), bot_type="calling_station", iterations=2500, rng=random.Random(7))
+    assert fold_dec["action"] == "fold"
+    printer.hud(_river_state(), fold_dec, live=True)
+    text = stream.getvalue()
+    assert "Action: FOLD (LIVE)" in text
+    assert "vs Calling Station · Weak · <35%" in text
+    assert "Verdict" not in text and "-EV Fold" in text
+
+    stream = io.StringIO()
+    printer = HudPrinter(color=False, stream=stream)
+    none_dec = dict(fold_dec, action="none", amount=None, tier="weak")
+    none_state = GameState(hero_cards=["7c", "2d"], board_cards=[], pot=10.0, to_call=0.0,
+                           available_buttons=[], is_hero_turn=True, street="Preflop", fingerprint="x")
+    printer.hud(none_state, none_dec, live=False)
+    assert "Board: —" in stream.getvalue() and "Action: NONE (DRY-RUN)" in stream.getvalue()
+
+
+def test_hud_printer_colors_status_dedupe_and_json_line() -> None:
+    stream = io.StringIO()
+    printer = HudPrinter(color=True, stream=stream)
+    printer.status("waiting for hero turn")
+    printer.status("waiting for hero turn")  # deduped
+    printer.warn("transient glitch")
+    printer.acted(make_decision("raise", 55.0) | {"fingerprint": "abc"})
+    printer.click_failed("abc")
+    printer.json_line({"a": 1})
+    text = stream.getvalue()
+    assert "\033[" in text and "\033[0m" in text
+    assert text.count("waiting for hero turn") == 1
+    assert "transient glitch" in text
+    assert "clicked RAISE 55.0 (turn abc)" in text
+    assert "could not be performed for turn abc" in text
+    assert 'JSON {"a": 1}' in text
+    printer.reset_status()
+    printer.status("waiting for hero turn")
+    assert stream.getvalue().count("waiting for hero turn") == 2
+
+    # NO_COLOR / non-tty disables ANSI by default
+    plain = io.StringIO()
+    assert HudPrinter(stream=plain).color is False
+
+
+# ---------------------------------------------------------------------------
+# execute_action
+# ---------------------------------------------------------------------------
+
+def test_execute_action_returns_false_safely_for_missing_or_disabled_elements() -> None:
+    page = FakePage()
+    pointer = HumanPointer(page, random.Random(1))
+    for action in ("fold", "check", "call"):
+        assert execute_action(page, make_decision(action), SELECTORS, pointer) is False
+    assert execute_action(page, make_decision("raise", 55.0), SELECTORS, pointer) is False
+    assert execute_action(page, make_decision("none"), SELECTORS, pointer) is False
+    assert execute_action(page, make_decision("bogus"), SELECTORS, pointer) is False
+    assert execute_action(page, {"action": "raise"}, SELECTORS, pointer) is False
+    assert page.mouse.clicks == [] and page.mouse.moves == []
+
+    # disabled / hidden buttons are never clicked
+    page = FakePage({
+        "#fold": [FakeLocator("fold", visible=False)],
+        "#check": [FakeLocator("check", enabled=False)],
+        "#call": [FakeLocator("call", box=None)],  # zero-size box -> cannot click
+        "#raise": [FakeLocator("raise", enabled=False)],
+        "#amount": [FakeLocator("amount")],
+    })
+    pointer = HumanPointer(page, random.Random(1))
+    for action in ("fold", "check", "call"):
+        assert execute_action(page, make_decision(action), SELECTORS, pointer) is False
+    assert execute_action(page, make_decision("raise", 55.0), SELECTORS, pointer) is False
+    assert page.mouse.clicks == []
+
+
+def test_execute_action_clicks_exact_button_with_pointer_movement() -> None:
+    fold = FakeLocator("fold", box=(10, 20, 100, 40))
+    check = FakeLocator("check", visible=False, box=(200, 20, 100, 40))
+    call = FakeLocator("call", box=(300, 20, 100, 40))
+    page = FakePage({"#fold": [fold], "#check": [check], "#call": [call]})
+    pointer = HumanPointer(page, random.Random(5))
+
+    assert execute_action(page, make_decision("fold"), SELECTORS, pointer) is True
+    assert fold.scrolled is True
+    assert len(page.mouse.clicks) == 1 and len(page.mouse.moves) == 1
+    x, y = page.mouse.clicks[0]
+    assert 10 + 100 * 0.32 <= x <= 10 + 100 * 0.68 and 20 + 40 * 0.32 <= y <= 20 + 40 * 0.68
+    assert 8 <= page.mouse.moves[0][2] <= 18
+
+    assert execute_action(page, make_decision("check"), SELECTORS, pointer) is False  # hidden
+    assert execute_action(page, make_decision("call"), SELECTORS, pointer) is True
+    assert len(page.mouse.clicks) == 2
+    x, y = page.mouse.clicks[1]
+    assert 300 <= x <= 400 and 20 <= y <= 60
+
+    # first actionable element wins when a selector matches several nodes
+    hidden_call = FakeLocator("call-hidden", visible=False)
+    shown_call = FakeLocator("call-shown", box=(0, 0, 50, 20))
+    page = FakePage({"#call": [hidden_call, shown_call]})
+    pointer = HumanPointer(page, random.Random(2))
+    assert execute_action(page, make_decision("call"), SELECTORS, pointer) is True
+    assert len(page.mouse.clicks) == 1
+
+
+def test_execute_action_raise_types_amount_then_clicks_raise() -> None:
+    amount = FakeLocator("amount", box=(0, 0, 90, 30))
+    raise_btn = FakeLocator("raise", box=(100, 0, 90, 30))
+    confirm = FakeLocator("confirm", visible=False, box=(200, 0, 90, 30))
+    page = FakePage({"#amount": [amount], "#raise": [raise_btn], "#confirm": [confirm]})
+    pointer = HumanPointer(page, random.Random(3))
+    assert execute_action(page, make_decision("raise", 152.1), SELECTORS, pointer) is True
+    assert amount.keys == ["Control+A", "Backspace"]
+    assert amount.typed == ["152.1"] and amount.value == "152.1"
+    assert len(page.mouse.clicks) == 2  # focus click on input + click on Raise
+    assert confirm.waited and confirm.waited[0]["state"] == "visible"  # two-step probe ran
+    assert raise_btn.scrolled is True
+
+
+def test_execute_action_raise_two_step_confirm_flow() -> None:
+    amount = FakeLocator("amount", box=(0, 0, 90, 30))
+    raise_btn = FakeLocator("raise", box=(100, 0, 90, 30))
+    confirm = FakeLocator("confirm", visible=False, box=(200, 0, 90, 30))
+
+    def on_click(x, y):
+        # Clicking Raise on a two-step site reveals the Confirm button.
+        if 100 <= x <= 190 and y <= 30:
+            confirm.visible = True
+
+    page = FakePage({"#amount": [amount], "#raise": [raise_btn], "#confirm": [confirm]}, on_click=on_click)
+    pointer = HumanPointer(page, random.Random(4))
+    assert execute_action(page, make_decision("raise", 55.0), SELECTORS, pointer) is True
+    assert amount.typed == ["55"]
+    assert len(page.mouse.clicks) == 3  # input focus, Raise, Confirm
+    cx, cy = page.mouse.clicks[2]
+    assert 200 <= cx <= 290 and cy <= 30
+    assert confirm.waited, "should have probed for the confirm button"
+
+
+def test_execute_action_raise_preopened_confirm_and_inputless_flows() -> None:
+    # Confirm already visible: fill input, click confirm directly (no extra raise click).
+    amount = FakeLocator("amount", box=(0, 0, 90, 30))
+    raise_btn = FakeLocator("raise", box=(100, 0, 90, 30))
+    confirm = FakeLocator("confirm", visible=True, box=(200, 0, 90, 30))
+    page = FakePage({"#amount": [amount], "#raise": [raise_btn], "#confirm": [confirm]})
+    pointer = HumanPointer(page, random.Random(6))
+    assert execute_action(page, make_decision("raise", 55.0), SELECTORS, pointer) is True
+    assert len(page.mouse.clicks) == 2  # input + confirm
+    cx, cy = page.mouse.clicks[1]
+    assert 200 <= cx <= 290
+
+    # No amount input at all: just click Raise (site default sizing).
+    raise_btn = FakeLocator("raise", box=(100, 0, 90, 30))
+    page = FakePage({"#raise": [raise_btn]})
+    pointer = HumanPointer(page, random.Random(6))
+    assert execute_action(page, make_decision("raise", 55.0), SELECTORS, pointer) is True
+    assert len(page.mouse.clicks) == 1
+
+    # No input and no Raise button -> False, never raises.
+    page = FakePage({"#amount": [FakeLocator("amount")]})
+    pointer = HumanPointer(page, random.Random(6))
+    assert execute_action(page, make_decision("raise", 55.0), SELECTORS, pointer) is False
+
+
+# ---------------------------------------------------------------------------
+# CLI + AutoPlayer helpers
+# ---------------------------------------------------------------------------
+
+def test_cli_defaults_and_mutually_exclusive_modes() -> None:
+    ap = build_parser()
+    defaults = ap.parse_args([])
+    assert defaults.live is False and defaults.inspect is False
+    assert defaults.bot_type == "calling_station" and defaults.opponents == 1
+    assert defaults.poll_ms == 800 and defaults.url == "" and defaults.once is False
+    assert ap.parse_args(["--live"]).live is True
+    assert ap.parse_args(["--dry-run"]).live is False
+    assert ap.parse_args(["--bot-type", "nit", "--opponents", "3", "--poll-ms", "250"]).bot_type == "nit"
+
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--dry-run", "--live"])
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--bot-type", "maniac"])
+    with pytest.raises(SystemExit):
+        main(["--opponents", "9"])
+    with pytest.raises(SystemExit):
+        main(["--opponents", "0"])
+    with pytest.raises(SystemExit):
+        main(["--inspect", "--live"])
+
+
+def test_autoplayer_sleep_is_interruptible() -> None:
+    args = build_parser().parse_args(["--poll-ms", "50"])
+    player = AutoPlayer(args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=io.StringIO()))
+    t0 = time.monotonic()
+    assert player._sleep(0.15) is True
+    assert time.monotonic() - t0 >= 0.14
+
+    timer = threading.Timer(0.08, lambda: setattr(player, "stop", True))
+    timer.start()
+    t0 = time.monotonic()
+    assert player._sleep(5.0) is False  # interrupted by the stop flag, far sooner than 5s
+    assert time.monotonic() - t0 < 1.0
+    timer.cancel()
+
+
+def test_autoplayer_poll_interval_is_clamped_and_signals_restore() -> None:
+    args = build_parser().parse_args(["--poll-ms", "5"])
+    player = AutoPlayer(args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=io.StringIO()))
+    assert player.poll_s == 0.05  # clamped to MIN_POLL_MS
+    before = player.stop
+    player._install_signals()
+    try:
+        player._handle_signal(2, None)
+        assert player.stop is True
+    finally:
+        player._restore_signals()
+    assert before is False and player.stop is True

@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gambit Play Bots — Mock Table</title>
+<style>
+  :root {
+    --bg: #0b1220; --felt: #123b2c; --felt-2: #0f2f24; --rail: #3b2a1a;
+    --card-bg: #f8fafc; --ink: #e5e7eb; --muted: #94a3b8; --gold: #f59e0b;
+    --green: #10b981; --red: #ef4444; --blue: #3b82f6; --panel: #111827;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: radial-gradient(circle at 50% 0%, #172033, var(--bg) 60%);
+    color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; align-items: center; padding: 18px 14px 40px;
+  }
+  .topbar { width: min(920px, 100%); display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+  .brand { font-weight: 800; letter-spacing: .12em; font-size: 15px; color: var(--gold); }
+  .brand span { color: var(--ink); font-weight: 600; letter-spacing: .02em; }
+  .table-meta { color: var(--muted); font-size: 12px; }
+  .table {
+    width: min(920px, 100%); border-radius: 160px / 110px; padding: 34px 46px 30px;
+    background: radial-gradient(ellipse at center, #1a5a43 0%, var(--felt) 45%, var(--felt-2) 100%);
+    border: 12px solid var(--rail); box-shadow: 0 24px 60px rgba(0,0,0,.55), inset 0 0 60px rgba(0,0,0,.35);
+    display: flex; flex-direction: column; align-items: center; gap: 14px;
+  }
+  .seat-name { font-size: 12px; text-transform: uppercase; letter-spacing: .1em; color: #cbd5e1; opacity: .9; }
+  .seat.villain { display: flex; gap: 10px; align-items: center; }
+  .bot-chips { font-size: 12px; color: var(--gold); background: rgba(0,0,0,.28); padding: 2px 10px; border-radius: 999px; }
+  .board-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; justify-content: center; min-height: 96px; }
+  .pot-badge {
+    background: rgba(0,0,0,.4); border: 1px solid rgba(245,158,11,.45); color: #fde68a; font-weight: 700;
+    padding: 7px 16px; border-radius: 999px; font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .board-cards, .hero-hand { display: flex; gap: 8px; min-height: 86px; align-items: center; }
+  .card {
+    width: 60px; height: 84px; border-radius: 8px; background: var(--card-bg); color: #0f172a;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0;
+    box-shadow: 0 4px 10px rgba(0,0,0,.45), inset 0 0 0 1px rgba(15,23,42,.12);
+    font-weight: 800; user-select: none;
+  }
+  .card .rank { font-size: 26px; line-height: 1; }
+  .card .suit { font-size: 24px; line-height: 1.05; }
+  .card.s { color: #0f172a; } .card.h { color: #dc2626; } .card.d { color: #2563eb; } .card.c { color: #15803d; }
+  .to-call-badge { color: #e2e8f0; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .turn-indicator {
+    color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+    padding: 4px 14px; border-radius: 999px; background: rgba(0,0,0,.25); border: 1px solid transparent;
+  }
+  .turn-indicator.active { color: #6ee7b7; border-color: rgba(16,185,129,.5); background: rgba(16,185,129,.12); }
+  .seat.hero { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .action-bar {
+    width: min(920px, 100%); margin-top: 18px; background: var(--panel); border: 1px solid #1f2937; border-radius: 14px;
+    padding: 14px 16px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center;
+  }
+  .btn {
+    appearance: none; border: 0; cursor: pointer; font: inherit; font-weight: 700; color: #0b1220;
+    padding: 11px 22px; border-radius: 10px; min-width: 96px; transition: transform .06s ease, filter .12s ease;
+  }
+  .btn:hover { filter: brightness(1.08); } .btn:active { transform: translateY(1px); }
+  .btn-fold { background: #f87171; } .btn-check { background: #34d399; } .btn-call { background: #60a5fa; } .btn-raise { background: #fbbf24; }
+  .raise-box { display: flex; align-items: center; gap: 8px; background: rgba(0,0,0,.22); padding: 6px 10px; border-radius: 12px; }
+  .raise-box[hidden] { display: none; }
+  .raise-box label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+  .raise-input {
+    width: 92px; padding: 9px 10px; border-radius: 8px; border: 1px solid #334155; background: #0b1220; color: var(--ink);
+    font: inherit; font-variant-numeric: tabular-nums;
+  }
+  .raise-confirm { background: #f59e0b; }
+  .hint { color: var(--muted); font-size: 12px; width: min(920px, 100%); margin-top: 14px; word-break: break-word; }
+  .hint code { color: #cbd5e1; background: rgba(148,163,184,.12); padding: 2px 6px; border-radius: 5px; }
+  [hidden] { display: none !important; }
+  @media (max-width: 640px) {
+    .table { border-radius: 40px; padding: 22px 14px; border-width: 8px; }
+    .card { width: 48px; height: 68px; } .card .rank { font-size: 20px; } .card .suit { font-size: 19px; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">GAMBIT <span>Play Bots</span></div>
+  <div class="table-meta">Mock Table · Play Bots · <span id="bot-name">Calling Station</span></div>
+</header>
+
+<main class="table" id="table" aria-label="Mock Gambit Play Bots table">
+  <div class="seat villain">
+    <span class="seat-name">Gambit Bot</span>
+    <span class="bot-chips" id="bot-stack">1,000 BB</span>
+  </div>
+
+  <div class="board-row">
+    <div class="pot-badge" data-testid="pot-amount" id="pot-amount">Pot: 100 BB</div>
+    <div class="board-cards" data-testid="board-cards" id="board-cards"></div>
+  </div>
+
+  <div class="to-call-badge" data-testid="to-call-amount" id="to-call-amount">To call: 50 BB</div>
+  <div class="turn-indicator active" data-testid="turn-indicator" id="turn-indicator">Your turn to act</div>
+
+  <div class="seat hero">
+    <div class="seat-name">Hero</div>
+    <div class="hero-hand" data-testid="hero-cards" id="hero-cards"></div>
+  </div>
+</main>
+
+<section class="action-bar" id="action-bar" aria-label="Hero actions">
+  <button type="button" class="btn btn-fold" data-testid="btn-fold" data-action="fold" id="btn-fold">Fold</button>
+  <button type="button" class="btn btn-check" data-testid="btn-check" data-action="check" id="btn-check" hidden>Check</button>
+  <button type="button" class="btn btn-call" data-testid="btn-call" data-action="call" id="btn-call">Call 50</button>
+  <div class="raise-box" id="raise-box">
+    <label for="raise-input">Raise to</label>
+    <input type="number" class="raise-input" data-testid="raise-input" id="raise-input" name="raise-amount" min="0" step="0.5" inputmode="decimal" aria-label="Raise amount">
+    <button type="button" class="btn btn-raise" data-testid="btn-raise" data-action="raise" id="btn-raise">Raise</button>
+    <button type="button" class="btn raise-confirm" data-testid="raise-confirm" data-action="confirm-raise" id="btn-raise-confirm" hidden>Confirm Raise</button>
+  </div>
+</section>
+
+<p class="hint">window.__lastAction: <code id="last-action">null</code></p>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------------------------------------------------------------- vocabulary
+  var SUIT_SYMBOL = { s: "♠", h: "♥", d: "♦", c: "♣" };
+  var SUIT_WORD = { s: "spades", h: "hearts", d: "diamonds", c: "clubs" };
+  var RANK_WORD = { A: "ace", K: "king", Q: "queen", J: "jack", T: "10", "9": "nine", "8": "eight",
+                    "7": "seven", "6": "six", "5": "five", "4": "four", "3": "three", "2": "two" };
+
+  function rankLabel(rank) { return rank === "T" ? "10" : rank; }
+  function formatAmount(v) {
+    var n = Number(v);
+    if (!isFinite(n)) return "0";
+    return (Math.round(n * 100) / 100).toLocaleString("en-US");
+  }
+
+  // ---------------------------------------------------------------- scenarios
+  // Every scenario is a complete table state. `hero`/`board` entries are either
+  // "Ah" (rendered with data-card) or {card: "A♠", repr: "text"|"ten"|"class"|
+  // "aria"|"rankattr"|"data"} to exercise the parser's different card notations.
+  var SCENARIOS = {
+    // Calling Station, flop Ah Kd on Qs Jh 2c, pot 100, to call 50 -> raise ~55 (55% pot)
+    flop: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50,
+            buttons: { fold: true, check: false, call: true, raise: true } },
+    // Turn, checked to, pot 390 -> thin value bet 33-45% pot -> raise ~152.1
+    turn: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c", "9d"], pot: 390, toCall: 0,
+            buttons: { fold: true, check: true, call: false, raise: true } },
+    // River, weak hand, checked to -> Give Up / Fold to Any Bet -> free check
+    river: { hero: ["7c", "2d"], board: ["As", "Ks", "Qh", "9d", "4c"], pot: 250, toCall: 0,
+             buttons: { fold: true, check: true, call: false, raise: true } },
+    // River, weak hand facing a big bet -> -EV Fold -> fold
+    fold_spot: { hero: ["7c", "2d"], board: ["As", "Ks", "Qh", "9d", "4c"], pot: 250, toCall: 300,
+                 buttons: { fold: true, check: false, call: true, raise: true } },
+    // Preflop aces, checked to -> open-raise for value
+    preflop: { hero: ["As", "Ad"], board: [], pot: 30, toCall: 0,
+               buttons: { fold: true, check: true, call: false, raise: true } },
+    // Raise intent but no raise button -> fall back to call
+    no_raise: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50,
+                buttons: { fold: true, check: false, call: true, raise: false } },
+    // Free check only (no raise button) -> check
+    free_check_only: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c", "9d"], pot: 390, toCall: 0,
+                       buttons: { fold: true, check: true, call: false, raise: false } },
+    // Free check but only a Fold button exists -> bot must refuse to fold ("none")
+    fold_only_free: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c", "9d"], pot: 390, toCall: 0,
+                      buttons: { fold: true, check: false, call: false, raise: false } },
+    // Not hero's turn: no buttons, inactive indicator
+    wait: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50, turn: false,
+            buttons: { fold: false, check: false, call: false, raise: false } },
+    // Mixed card notations + currency/label noise in pot and to-call
+    text_cards: { hero: [{ card: "As", repr: "text" }, { card: "Th", repr: "ten" }],
+                  board: [{ card: "Qs", repr: "class" }, { card: "Jh", repr: "aria" }, { card: "2c", repr: "rankattr" }],
+                  pot: 1250.5, toCall: 100, potRaw: "Pot: $1,250.50", toCallRaw: "Call 100 BB",
+                  buttons: { fold: true, check: false, call: true, raise: true } },
+    // Raise opens a confirmation button
+    raise_confirm: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50, raiseConfirm: true,
+                     buttons: { fold: true, check: false, call: true, raise: true } },
+    // No turn indicator element at all: buttons decide whether it is hero's turn
+    no_turn_indicator: { hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50, turnIndicator: false,
+                         buttons: { fold: true, check: false, call: true, raise: true } }
+  };
+
+  // ---------------------------------------------------------------- elements
+  var $ = function (id) { return document.getElementById(id); };
+  var potEl = $("pot-amount"), toCallEl = $("to-call-amount"), boardEl = $("board-cards"),
+      heroEl = $("hero-cards"), indicatorEl = $("turn-indicator"), tableEl = $("table"),
+      btnFold = $("btn-fold"), btnCheck = $("btn-check"), btnCall = $("btn-call"),
+      btnRaise = $("btn-raise"), raiseBox = $("raise-box"), raiseInput = $("raise-input"),
+      btnConfirm = $("btn-raise-confirm"), lastActionEl = $("last-action"), botNameEl = $("bot-name"),
+      botStackEl = $("bot-stack");
+
+  var state = null;
+  var confirmOpen = false;
+
+  window.__lastAction = null;
+  window.__actionLog = [];
+  window.__clickCount = 0;
+
+  // ---------------------------------------------------------------- render
+  function normaliseCard(spec) {
+    if (typeof spec === "string") return { card: spec, repr: "data" };
+    if (!spec || typeof spec !== "object" || typeof spec.card !== "string") return null;
+    return { card: spec.card, repr: spec.repr || "data" };
+  }
+
+  function cardElement(spec) {
+    var norm = normaliseCard(spec);
+    if (!norm || norm.card.length !== 2) return document.createElement("div");
+    var card = norm.card, rank = card[0], suit = card[1];
+    var el = document.createElement("div");
+    el.className = "card " + suit;
+    if (norm.repr === "data") {
+      el.setAttribute("data-card", card);
+      el.innerHTML = '<span class="rank">' + rankLabel(rank) + '</span><span class="suit">' + SUIT_SYMBOL[suit] + '</span>';
+    } else if (norm.repr === "text" || norm.repr === "ten") {
+      el.innerHTML = '<span class="rank">' + rankLabel(rank) + '</span><span class="suit">' + SUIT_SYMBOL[suit] + '</span>';
+    } else if (norm.repr === "class") {
+      el.classList.add(RANK_WORD[rank] + "_of_" + SUIT_WORD[suit]);
+    } else if (norm.repr === "aria") {
+      el.setAttribute("role", "img");
+      el.setAttribute("aria-label", RANK_WORD[rank] + " of " + SUIT_WORD[suit]);
+    } else if (norm.repr === "rankattr") {
+      el.setAttribute("data-rank", rank);
+      el.setAttribute("data-suit", suit);
+    }
+    return el;
+  }
+
+  function replaceChildren(el, nodes) {
+    while (el.firstChild) el.removeChild(el.firstChild);
+    nodes.forEach(function (n) { el.appendChild(n); });
+  }
+
+  function applyState(raw) {
+    var s = Object.assign({
+      hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50,
+      buttons: { fold: true, check: false, call: true, raise: true },
+      turn: true, raiseConfirm: false, turnIndicator: true, botName: "Calling Station"
+    }, raw || {});
+    s.buttons = Object.assign({ fold: true, check: false, call: true, raise: true }, s.buttons || {});
+    state = s;
+    confirmOpen = false;
+
+    var hero = Array.isArray(s.hero) ? s.hero : [];
+    var board = Array.isArray(s.board) ? s.board : [];
+    replaceChildren(heroEl, hero.map(cardElement));
+    replaceChildren(boardEl, board.map(cardElement));
+
+    potEl.textContent = s.potRaw || ("Pot: " + formatAmount(s.pot) + " BB");
+    toCallEl.textContent = s.toCallRaw || (Number(s.toCall) > 0 ? "To call: " + formatAmount(s.toCall) + " BB" : "To call: 0 BB");
+    botNameEl.textContent = s.botName || "Calling Station";
+    botStackEl.textContent = formatAmount(s.botStack != null ? s.botStack : 1000) + " BB";
+
+    var isTurn = s.turn !== false;
+
+    // Turn indicator element (removed entirely when turnIndicator === false).
+    if (s.turnIndicator === false) {
+      if (indicatorEl && indicatorEl.parentNode) indicatorEl.parentNode.removeChild(indicatorEl);
+    } else if (!indicatorEl.isConnected) {
+      tableEl.appendChild(indicatorEl);
+    }
+    if (indicatorEl) {
+      indicatorEl.className = "turn-indicator" + (isTurn ? " active" : "");
+      indicatorEl.textContent = isTurn ? "Your turn to act" : "Waiting for opponent bot…";
+    }
+
+    btnFold.hidden = !(isTurn && s.buttons.fold);
+    btnCheck.hidden = !(isTurn && s.buttons.check);
+    btnCall.hidden = !(isTurn && s.buttons.call);
+    btnRaise.hidden = !(isTurn && s.buttons.raise);
+    raiseBox.hidden = !(isTurn && s.buttons.raise);
+    btnCheck.disabled = !s.buttons.check;
+    btnCall.textContent = Number(s.toCall) > 0 ? "Call " + formatAmount(s.toCall) : "Call";
+    raiseInput.value = "";
+    btnConfirm.hidden = !(isTurn && s.raiseConfirm && confirmOpen);
+    renderLastAction();
+  }
+
+  function renderLastAction() {
+    lastActionEl.textContent = window.__lastAction ? JSON.stringify(window.__lastAction) : "null";
+  }
+
+  // ---------------------------------------------------------------- actions
+  function readRaiseAmount() {
+    var raw = String(raiseInput.value || "").trim();
+    if (raw === "") return null;
+    var n = Number(raw);
+    return isFinite(n) ? n : null;
+  }
+
+  function plainCard(spec) {
+    if (typeof spec === "string") return spec;
+    return spec && typeof spec.card === "string" ? spec.card : null;
+  }
+
+  function recordAction(action, amount) {
+    var payload = {
+      action: action,
+      amount: amount,
+      pot: state ? state.pot : null,
+      to_call: state ? state.toCall : null,
+      hero: state ? (state.hero || []).map(plainCard) : [],
+      board: state ? (state.board || []).map(plainCard) : [],
+      seq: window.__actionLog.length + 1,
+      t: Date.now(),
+      iso: new Date().toISOString()
+    };
+    window.__lastAction = payload;
+    window.__actionLog.push(payload);
+    window.__clickCount += 1;
+    renderLastAction();
+    // Telemetry so an external harness (or the auto-player's E2E suite) can
+    // observe clicks without sharing the browser. Harmless on file:// pages.
+    try {
+      if (location.protocol === "http:" || location.protocol === "https:") {
+        fetch("/__action", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload), keepalive: true
+        }).catch(function () {});
+      }
+    } catch (e) { /* ignore */ }
+    return payload;
+  }
+
+  btnFold.addEventListener("click", function () { recordAction("fold", null); });
+  btnCheck.addEventListener("click", function () { recordAction("check", null); });
+  btnCall.addEventListener("click", function () { recordAction("call", null); });
+  btnRaise.addEventListener("click", function () {
+    if (state && state.raiseConfirm) {
+      // Two-step site flow: Raise reveals a Confirm button and records nothing yet.
+      confirmOpen = true;
+      btnConfirm.hidden = false;
+      return;
+    }
+    recordAction("raise", readRaiseAmount());
+  });
+  btnConfirm.addEventListener("click", function () {
+    confirmOpen = false;
+    btnConfirm.hidden = true;
+    recordAction("raise", readRaiseAmount());
+  });
+
+  // ---------------------------------------------------------------- public API
+  window.__mock = {
+    scenarios: Object.keys(SCENARIOS),
+    getState: function () { return state; },
+    set: function (raw) { applyState(raw); return state; },
+    setScenario: function (name) {
+      if (!SCENARIOS[name]) throw new Error("Unknown scenario: " + name);
+      applyState(JSON.parse(JSON.stringify(SCENARIOS[name])));
+      return state;
+    },
+    reset: function () {
+      window.__lastAction = null;
+      window.__actionLog = [];
+      window.__clickCount = 0;
+      renderLastAction();
+    }
+  };
+  window.__setTable = window.__mock.set;
+
+  // ---------------------------------------------------------------- boot
+  var params = new URLSearchParams(location.search);
+  var initial = {};
+  var scenario = params.get("scenario");
+  if (scenario && SCENARIOS[scenario]) {
+    initial = JSON.parse(JSON.stringify(SCENARIOS[scenario]));
+  } else if (params.get("state")) {
+    try { initial = JSON.parse(params.get("state")) || {}; } catch (e) { initial = {}; }
+  }
+  if (params.get("bot")) initial.botName = params.get("bot");
+  applyState(initial);
+
+  // Optional remote control (test harness): poll /__state and apply overrides so
+  // an external test can advance the table to the next street/turn.
+  if (params.get("remote") === "1" && (location.protocol === "http:" || location.protocol === "https:")) {
+    var lastRemote = "null";
+    setInterval(function () {
+      fetch("/__state", { cache: "no-store" }).then(function (r) {
+        return r.ok ? r.text() : "null";
+      }).then(function (txt) {
+        if (txt === lastRemote) return;
+        lastRemote = txt;
+        var data = null;
+        try { data = JSON.parse(txt); } catch (e) { data = null; }
+        if (data && typeof data === "object") window.__mock.set(data);
+      }).catch(function () { /* harness not available */ });
+    }, 150);
+  }
+})();
+</script>
+</body>
+</html>

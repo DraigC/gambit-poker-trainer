@@ -1,0 +1,637 @@
+"""Gambit Play Bots auto-player: CLI + polling loop.
+
+Usage
+-----
+    python -m bot.autoplayer --inspect [--url URL]
+    python -m bot.autoplayer --dry-run [--url URL] [--bot-type calling_station] ...
+    python -m bot.autoplayer --live    [--url URL] [--bot-type calling_station] ...
+
+``--dry-run`` is the default: it reads the table, runs the equity engine and
+exploit matrix, and prints a HUD line per distinct table state without ever
+touching the mouse or keyboard.
+
+``--live`` adds a randomized human-like delay (``random.uniform(1.2, 2.8)`` s),
+re-verifies the table state, moves the pointer and clicks the chosen button.
+A ``TurnGuard`` keyed on the parser's ``turn_fingerprint`` guarantees the same
+decision state is never clicked twice while waiting for the site to update.
+
+Every poll cycle is wrapped in try/except so transient DOM re-renders only log
+a warning.  SIGINT/SIGTERM close the browser context cleanly (profile intact).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import signal
+import sys
+import time
+from collections import deque
+from typing import Any, Mapping, TextIO
+
+from bot import browser as browser_mod
+from bot.decision import (
+    ACTION_NONE,
+    DEFAULT_BOT_TYPE,
+    DEFAULT_ITERATIONS,
+    DEFAULT_OPPONENTS,
+    decide,
+)
+from bot.parser import GameState, parse_game_state
+from engine.exploits import ARCHETYPES, BOT_TYPES
+
+DEFAULT_POLL_MS = 800
+MIN_POLL_MS = 50
+HUMAN_DELAY_RANGE = (1.2, 2.8)  # seconds, per the spec
+
+TIER_LABELS = {
+    "nutted": "Nutted · ≥75%",
+    "strong": "Strong · 55–74%",
+    "medium": "Medium / Draw · 35–54%",
+    "weak": "Weak · <35%",
+}
+
+# ---------------------------------------------------------------------------
+# ANSI colour helpers
+# ---------------------------------------------------------------------------
+_RESET = "\033[0m"
+_CODES = {
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "red": "\033[31m",
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "blue": "\033[34m",
+    "magenta": "\033[35m",
+    "cyan": "\033[36m",
+    "white": "\033[97m",
+}
+_ACTION_COLORS = {"raise": "green", "call": "green", "check": "yellow", "fold": "red", "none": "dim"}
+
+
+class HudPrinter:
+    """Crisp, colour-coded terminal HUD (colours auto-disabled on pipes)."""
+
+    def __init__(self, color: bool | None = None, stream: TextIO | None = None) -> None:
+        self.stream = stream if stream is not None else sys.stdout
+        if color is None:
+            env = os.environ.get("GAMBIT_BOT_COLOR", "").strip().lower()
+            if env in ("1", "true", "yes", "on"):
+                color = True
+            elif env in ("0", "false", "no", "off") or os.environ.get("NO_COLOR"):
+                color = False
+            else:
+                try:
+                    color = bool(self.stream.isatty())
+                except Exception:  # noqa: BLE001
+                    color = False
+        self.color = bool(color)
+        self._last_status: str | None = None
+
+    # -- low level ---------------------------------------------------------
+    def paint(self, text: str, *styles: str) -> str:
+        if not self.color or not styles:
+            return text
+        prefix = "".join(_CODES.get(s, "") for s in styles)
+        return f"{prefix}{text}{_RESET}"
+
+    def emit(self, text: str = "") -> None:
+        try:
+            print(text, file=self.stream, flush=True)
+        except Exception:  # noqa: BLE001 - a broken pipe must never crash the bot
+            pass
+
+    # -- building blocks ---------------------------------------------------
+    def banner(self, *, live: bool, bot_type: str, opponents: int, url: str, poll_ms: int, once: bool, seed: int | None) -> None:
+        mode = "LIVE" if live else "DRY-RUN (default)"
+        rule = "─" * 78
+        self.emit(self.paint(rule, "dim"))
+        self.emit(
+            self.paint(" Gambit Auto-Player ", "bold")
+            + self.paint(f"| mode: {mode}", "green" if live else "yellow")
+            + f" | bot: {ARCHETYPES[bot_type]['label']} ({bot_type})"
+            + f" | opponents: {opponents} | poll: {poll_ms} ms"
+        )
+        self.emit(self.paint(f" table: {url or 'about:blank'}") + (f" | seed: {seed}" if seed is not None else "") + (" | once" if once else ""))
+        self.emit(self.paint(rule, "dim"))
+
+    def info(self, text: str) -> None:
+        self.emit(self.paint(f"[info] {text}", "dim"))
+
+    def warn(self, text: str) -> None:
+        self.emit(self.paint(f"[warn] {text}", "yellow"))
+
+    def status(self, text: str) -> None:
+        """Dim one-line status, deduplicated so polling stays quiet."""
+        if text == self._last_status:
+            return
+        self._last_status = text
+        self.emit(self.paint(f"[wait] {text}", "dim"))
+
+    def reset_status(self) -> None:
+        self._last_status = None
+
+    def hud(self, state: GameState, decision: Mapping[str, Any], *, live: bool) -> None:
+        self._last_status = None
+        mode = "LIVE" if live else "DRY-RUN"
+        street = (state.street or decision.get("street") or "?").upper()
+        board_txt = " ".join(state.board_cards) if state.board_cards else "—"
+        action = str(decision.get("action") or ACTION_NONE)
+        if action == "raise" and decision.get("amount") is not None:
+            action_txt = f"RAISE {float(decision['amount']):.1f}"
+        elif action == ACTION_NONE:
+            action_txt = "NONE"
+        else:
+            action_txt = action.upper()
+
+        head = (
+            self.paint(f"[{street}]", "cyan", "bold")
+            + f" Hero: {' '.join(state.hero_cards)} | Board: {board_txt} | "
+            + f"Eq: {float(decision['equity_pct']):.1f}% vs Req: {float(decision['required_equity_pct']):.1f}% | "
+            + self.paint(f"Action: {action_txt}", _ACTION_COLORS.get(action, "white"), "bold")
+            + " "
+            + self.paint(f"({mode})", "green" if live else "yellow")
+        )
+        self.emit(head)
+
+        label = ARCHETYPES[decision["bot_type"]]["label"]
+        tier = TIER_LABELS.get(decision["tier"], decision["tier"])
+        ev = float(decision["ev_bb"])
+        ev_txt = ("+" if ev > 0 else "−" if ev < 0 else "") + f"{abs(ev):.2f}"
+        verdict = decision["verdict"]
+        tone = decision.get("verdict_tone", "")
+        verdict_color = {"plus_ev": "green", "marginal": "yellow", "minus_ev": "red", "free": "cyan"}.get(tone, "white")
+        self.emit(
+            self.paint("       ", "dim")
+            + self.paint(f"vs {label}", "bold")
+            + f" · {tier} | EV {ev_txt} bb | "
+            + self.paint(verdict, verdict_color, "bold")
+        )
+
+        exploit = decision.get("exploit") or {}
+        sizing = exploit.get("sizing") or "None"
+        bluff = exploit.get("bluff_frequency") or "—"
+        frac = decision.get("sizing_fraction")
+        frac_txt = f", {frac * 100:.0f}% pot" if action == "raise" and frac is not None else ""
+        self.emit(
+            self.paint("       ", "dim")
+            + self.paint("Playbook: ", "dim")
+            + f"{exploit.get('action', '—')} [{sizing}{frac_txt}; bluff: {bluff}]"
+        )
+        if decision.get("reasoning"):
+            self.emit(self.paint("       ", "dim") + self.paint("Why: ", "dim") + str(decision["reasoning"]))
+        for note in decision.get("notes") or []:
+            self.emit(self.paint("       ", "dim") + self.paint(f"Note: {note}", "yellow"))
+
+    def json_line(self, payload: Mapping[str, Any]) -> None:
+        self.emit("JSON " + json.dumps(payload, ensure_ascii=False, default=str))
+
+    def acted(self, decision: Mapping[str, Any]) -> None:
+        action = str(decision.get("action") or "")
+        if action == "raise" and decision.get("amount") is not None:
+            txt = f"clicked RAISE {float(decision['amount']):.1f}"
+        else:
+            txt = f"clicked {action.upper()}"
+        self.emit(self.paint(f"[live] {txt} (turn {decision.get('fingerprint', '')})", "green", "bold"))
+
+    def click_failed(self, fingerprint: str) -> None:
+        self.warn(f"click could not be performed for turn {fingerprint} (button/input missing or disabled); retrying next poll")
+
+
+# ---------------------------------------------------------------------------
+# Turn guard
+# ---------------------------------------------------------------------------
+
+class TurnGuard:
+    """Remembers turn fingerprints that were already acted on (bounded LRU)."""
+
+    def __init__(self, max_history: int = 128) -> None:
+        self.max_history = max(1, int(max_history))
+        self._order: deque[str] = deque()
+        self._seen: set[str] = set()
+
+    def seen(self, fingerprint: str) -> bool:
+        return fingerprint in self._seen
+
+    def mark(self, fingerprint: str) -> None:
+        if not fingerprint or fingerprint in self._seen:
+            return
+        self._seen.add(fingerprint)
+        self._order.append(fingerprint)
+        while len(self._order) > self.max_history:
+            old = self._order.popleft()
+            self._seen.discard(old)
+
+    def clear(self) -> None:
+        self._order.clear()
+        self._seen.clear()
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+    def __contains__(self, fingerprint: object) -> bool:
+        return fingerprint in self._seen
+
+
+# ---------------------------------------------------------------------------
+# Human-like pointer
+# ---------------------------------------------------------------------------
+
+class HumanPointer:
+    """Small mouse helper: scroll into view, jittery move, tiny pause, click."""
+
+    def __init__(self, page: Any, rng: Any = None) -> None:
+        self.page = page
+        self.rng = rng or random
+        self.x = 0.0
+        self.y = 0.0
+
+    def click(self, locator: Any) -> bool:
+        rng = self.rng
+        try:
+            try:
+                locator.scroll_into_view_if_needed(timeout=1500)
+            except Exception:  # noqa: BLE001 - scrolling is best-effort
+                pass
+            box = locator.bounding_box()
+            if not box or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
+                return False
+            cx = box["x"] + box["width"] * (0.5 + rng.uniform(-0.18, 0.18))
+            cy = box["y"] + box["height"] * (0.5 + rng.uniform(-0.18, 0.18))
+            steps = rng.randint(8, 18)
+            self.page.mouse.move(cx, cy, steps=steps)
+            time.sleep(rng.uniform(0.04, 0.14))
+            self.page.mouse.click(cx, cy)
+            self.x, self.y = cx, cy
+            return True
+        except Exception:  # noqa: BLE001 - element detached mid-click etc.
+            return False
+
+
+# ---------------------------------------------------------------------------
+# Action execution
+# ---------------------------------------------------------------------------
+
+def _first_actionable(page: Any, selector: str) -> Any | None:
+    """First visible + enabled element for ``selector`` or None. Never raises."""
+    if not selector:
+        return None
+    try:
+        loc = page.locator(selector)
+        count = min(loc.count(), 12)
+    except Exception:  # noqa: BLE001
+        return None
+    for i in range(count):
+        candidate = loc.nth(i)
+        try:
+            if candidate.is_visible() and candidate.is_enabled():
+                return candidate
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def format_amount(amount: float) -> str:
+    """Render a raise amount for typing into the site's input."""
+    value = round(float(amount), 1)
+    if value == int(value):
+        return str(int(value))
+    return f"{value:.1f}"
+
+
+def execute_action(
+    page: Any,
+    decision: Mapping[str, Any],
+    selectors: Mapping[str, Any],
+    pointer: HumanPointer,
+) -> bool:
+    """Perform the decided UI action. Returns True only if a click was made.
+
+    Never raises for missing/disabled/hidden elements; returns False instead
+    so the caller can retry on the next poll without double-clicking.
+    """
+    action = str(decision.get("action") or "")
+    if action not in ("fold", "check", "call", "raise"):
+        return False
+
+    if action in ("fold", "check", "call"):
+        target = _first_actionable(page, str(selectors.get("btn_" + action) or ""))
+        if target is None:
+            return False
+        return pointer.click(target)
+
+    # ---- raise ------------------------------------------------------------
+    amount = decision.get("amount")
+    input_sel = str(selectors.get("raise_input") or "")
+    confirm_sel = str(selectors.get("raise_confirm") or "")
+    raise_sel = str(selectors.get("btn_raise") or "")
+
+    input_loc = _first_actionable(page, input_sel) if input_sel and amount is not None else None
+    confirm_loc = _first_actionable(page, confirm_sel) if confirm_sel else None
+    raise_loc = None
+
+    if input_loc is not None and amount is not None:
+        if confirm_loc is None:
+            # Make sure there is something to submit before typing anything:
+            # never touch the page when the whole raise flow cannot complete.
+            raise_loc = _first_actionable(page, raise_sel)
+            if raise_loc is None:
+                return False
+        # Focus + type the sizing like a human would.
+        if not pointer.click(input_loc):
+            return False
+        text = format_amount(float(amount))
+        try:
+            input_loc.press("Control+A")
+            input_loc.press("Backspace")
+            input_loc.type(text, delay=random.randint(35, 95))
+        except Exception:  # noqa: BLE001
+            try:
+                input_loc.fill(text)
+            except Exception:  # noqa: BLE001
+                return False
+        if confirm_loc is not None:
+            # Confirm button was already visible: click it now.
+            return pointer.click(confirm_loc)
+        if not pointer.click(raise_loc):
+            return False
+        # Two-step flow: a confirm button may appear after clicking Raise.
+        if confirm_sel:
+            try:
+                page.locator(confirm_sel).first.wait_for(state="visible", timeout=1500)
+            except Exception:  # noqa: BLE001 - one-step sites never show it
+                pass
+            new_confirm = _first_actionable(page, confirm_sel)
+            if new_confirm is not None:
+                return pointer.click(new_confirm)
+        return True
+
+    # No usable amount input: click Raise and let the site apply its default.
+    raise_loc = _first_actionable(page, raise_sel)
+    if raise_loc is None:
+        return False
+    return pointer.click(raise_loc)
+
+
+# ---------------------------------------------------------------------------
+# Auto-player
+# ---------------------------------------------------------------------------
+
+class AutoPlayer:
+    """Polling loop wiring browser snapshot -> parser -> decision -> action."""
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        selectors: Mapping[str, Any] | None = None,
+        printer: HudPrinter | None = None,
+        rng: random.Random | None = None,
+        iterations: int = DEFAULT_ITERATIONS,
+    ) -> None:
+        self.args = args
+        self.selectors = dict(selectors) if selectors is not None else browser_mod.load_selectors()
+        self.printer = printer or HudPrinter()
+        self.rng = rng if rng is not None else (random.Random(args.seed) if getattr(args, "seed", None) is not None else random.Random())
+        self.iterations = int(iterations)
+        self.guard = TurnGuard()
+        self.stop = False
+        self.page: Any = None
+        self.pointer: HumanPointer | None = None
+        self.poll_s = max(MIN_POLL_MS, int(getattr(args, "poll_ms", DEFAULT_POLL_MS))) / 1000.0
+        self._prev_handlers: dict[int, Any] = {}
+
+    # -- signals -----------------------------------------------------------
+    def _handle_signal(self, signum: int, frame: Any) -> None:  # noqa: ARG002
+        self.stop = True
+
+    def _install_signals(self) -> None:
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                self._prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, self._handle_signal)
+            except (ValueError, OSError):  # not main thread
+                pass
+
+    def _restore_signals(self) -> None:
+        for sig, handler in self._prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+        self._prev_handlers.clear()
+
+    # -- sleeping ----------------------------------------------------------
+    def _sleep(self, seconds: float) -> bool:
+        """Sleep in short slices; returns False if interrupted by a signal."""
+        end = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            if self.stop:
+                return False
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(0.05, remaining))
+
+    # -- one poll cycle ----------------------------------------------------
+    def _cycle(self) -> dict[str, Any]:
+        args = self.args
+        raw = browser_mod.extract_snapshot(self.page, self.selectors)
+        if not isinstance(raw, dict) or raw.get("_error"):
+            err = raw.get("_error") if isinstance(raw, dict) else "empty snapshot"
+            self.printer.status(f"DOM read issue ({err}); retrying")
+            return {"status": "error"}
+
+        state = parse_game_state(raw)
+        if not state.is_hero_turn:
+            self.printer.status(
+                f"waiting for hero turn (indicator={state.turn_indicator_active}, "
+                f"buttons={state.available_buttons or 'none'}, street={state.street})"
+            )
+            return {"status": "waiting"}
+        if not state.valid:
+            self.printer.status("table state incomplete: " + "; ".join(state.issues))
+            return {"status": "invalid"}
+        if self.guard.seen(state.fingerprint):
+            self.printer.status(f"holding turn {state.fingerprint}: already handled, waiting for the table to update")
+            return {"status": "held"}
+
+        decision = decide(
+            state,
+            bot_type=args.bot_type,
+            opponents=args.opponents,
+            iterations=self.iterations,
+            rng=self.rng,
+        )
+        live = bool(args.live)
+        self.printer.hud(state, decision, live=live)
+        if getattr(args, "json_out", False):
+            self.printer.json_line({"mode": "live" if live else "dry-run", "state": state.as_dict(), "decision": dict(decision)})
+
+        if not live:
+            self.guard.mark(state.fingerprint)
+            return {"status": "decided", "decision": decision, "state": state}
+
+        if decision["action"] == ACTION_NONE:
+            self.printer.warn("no safe action for this state; skipping without clicking")
+            self.guard.mark(state.fingerprint)
+            return {"status": "decided", "decision": decision, "state": state}
+
+        # ---- LIVE: human-like pause, then re-verify before clicking -------
+        delay = random.uniform(*HUMAN_DELAY_RANGE)
+        self.printer.status(f"thinking… {delay:.2f}s before clicking")
+        if not self._sleep(delay):
+            self.printer.info("interrupted during thinking delay; no click performed")
+            return {"status": "interrupted"}
+
+        raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
+        state2 = parse_game_state(raw2) if isinstance(raw2, dict) and not raw2.get("_error") else None
+        if state2 is None or not state2.is_hero_turn or state2.fingerprint != state.fingerprint:
+            self.printer.warn("table changed during the thinking delay; aborting click and re-evaluating")
+            return {"status": "changed"}
+        if decision["action"] not in state2.available_buttons:
+            self.printer.warn(f"action '{decision['action']}' is no longer available; aborting click")
+            return {"status": "changed"}
+
+        assert self.pointer is not None
+        ok = execute_action(self.page, decision, self.selectors, self.pointer)
+        if not ok:
+            self.printer.click_failed(state.fingerprint)
+            return {"status": "click_failed"}
+        self.guard.mark(state.fingerprint)
+        self.printer.acted(decision)
+        return {"status": "acted", "decision": decision, "state": state}
+
+    # -- main loop ---------------------------------------------------------
+    def run(self) -> int:
+        from playwright.sync_api import sync_playwright
+
+        args = self.args
+        if not (1 <= int(args.opponents) <= 8):
+            self.printer.warn(f"--opponents must be between 1 and 8 (got {args.opponents})")
+            return 2
+        if args.bot_type not in BOT_TYPES:
+            self.printer.warn(f"unknown --bot-type {args.bot_type!r}; expected one of {', '.join(BOT_TYPES)}")
+            return 2
+
+        target = browser_mod.resolve_url(args.url)
+        self._install_signals()
+        exit_code = 0
+        interrupted = False
+        try:
+            with sync_playwright() as p:
+                try:
+                    context = browser_mod.launch_context(
+                        p,
+                        headless=True if getattr(args, "headless", False) else None,
+                        profile_dir=getattr(args, "profile_dir", None),
+                        browser_path=getattr(args, "browser_path", None),
+                    )
+                except (FileNotFoundError, RuntimeError) as exc:
+                    self.printer.warn(f"browser launch failed: {exc}")
+                    return 2
+                try:
+                    page = browser_mod.first_page(context)
+                    self.page = page
+                    self.pointer = HumanPointer(page)
+                    try:
+                        page.goto(target, wait_until="domcontentloaded", timeout=30000)
+                    except Exception as exc:  # noqa: BLE001
+                        self.printer.warn(f"navigation to {target} failed: {type(exc).__name__}: {exc}")
+                    self.printer.banner(
+                        live=bool(args.live),
+                        bot_type=args.bot_type,
+                        opponents=int(args.opponents),
+                        url=target,
+                        poll_ms=int(self.poll_s * 1000),
+                        once=bool(args.once),
+                        seed=getattr(args, "seed", None),
+                    )
+                    if target == "about:blank":
+                        self.printer.info("No --url supplied: log in and open a Play Bots table in this Brave window; the bot will pick it up automatically.")
+                    while not self.stop:
+                        cycle_start = time.monotonic()
+                        try:
+                            result = self._cycle()
+                        except KeyboardInterrupt:
+                            self.stop = True
+                            interrupted = True
+                            break
+                        except Exception as exc:  # noqa: BLE001 - transient DOM re-renders never crash the loop
+                            self.printer.warn(f"poll error (will retry): {type(exc).__name__}: {exc}")
+                            result = {"status": "error"}
+                        if bool(args.once) and result.get("status") in ("decided", "acted"):
+                            break
+                        wait = self.poll_s - (time.monotonic() - cycle_start)
+                        if not self._sleep(wait):
+                            break
+                finally:
+                    try:
+                        context.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            self._restore_signals()
+
+        if interrupted or self.stop:
+            self.printer.info("interrupted; browser closed and profile saved cleanly")
+        else:
+            self.printer.info("auto-player finished; browser closed")
+        return exit_code
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="python -m bot.autoplayer",
+        description="Gambit Play Bots auto-player (equity + exploit driven).",
+    )
+    ap.add_argument("--inspect", action="store_true", help="open the table; ENTER dumps a fresh bot/dom_snapshot.html + bot/dom_summary.json, q + ENTER or Ctrl+C quits")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="live", action="store_false", help="log states and intended actions without clicking (default)")
+    mode.add_argument("--live", dest="live", action="store_true", help="execute real clicks after a human-like delay")
+    ap.set_defaults(live=False)
+    ap.add_argument("--bot-type", default=DEFAULT_BOT_TYPE, choices=list(BOT_TYPES), help=f"target archetype (default: {DEFAULT_BOT_TYPE})")
+    ap.add_argument("--opponents", type=int, default=DEFAULT_OPPONENTS, help="number of opponents at the table (default: 1)")
+    ap.add_argument("--poll-ms", type=int, default=DEFAULT_POLL_MS, help=f"poll interval in ms (default: {DEFAULT_POLL_MS})")
+    ap.add_argument("--url", default="", help="table URL or local HTML path (default: blank tab, navigate manually)")
+    ap.add_argument("--once", action="store_true", help="exit after the first decision is made (useful for scripts and tests)")
+    ap.add_argument("--seed", type=int, default=None, help="seed the equity RNG for reproducible decisions")
+    ap.add_argument("--profile-dir", default=None, help="persistent Brave profile directory (default: ./brave_profile)")
+    ap.add_argument("--browser-path", default=None, help="browser executable override (default: auto-detected Brave)")
+    ap.add_argument("--headless", action="store_true", help="launch headless (automated tests; falls back to bundled Chromium if Brave is absent)")
+    ap.add_argument("--json", dest="json_out", action="store_true", help="also print one 'JSON {...}' line per decision")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.inspect:
+        if args.live:
+            ap.error("--inspect cannot be combined with --live/--dry-run")
+        result = browser_mod.inspect_mode(
+            args.url,
+            headless=True if args.headless else None,
+            profile_dir=args.profile_dir,
+            browser_path=args.browser_path,
+        )
+        return 1 if result.get("cancelled") else 0
+    if args.opponents < 1 or args.opponents > 8:
+        ap.error("--opponents must be between 1 and 8")
+    if args.poll_ms < MIN_POLL_MS:
+        args.poll_ms = MIN_POLL_MS
+    return AutoPlayer(args).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

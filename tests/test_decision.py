@@ -1,0 +1,390 @@
+"""Unit tests for the deterministic decision bridge (bot/decision.py)."""
+
+from __future__ import annotations
+
+import random
+
+import pytest
+
+from bot.decision import (
+    DEFAULT_ITERATIONS,
+    clamp_raise_amount,
+    classify_intent,
+    decide,
+    raise_amount,
+    sizing_fraction,
+)
+from bot.parser import GameState, street_for_board, turn_fingerprint
+from engine.exploits import BOT_TYPES, EXPLOIT_MATRIX, get_exploit
+
+ALL_BUTTONS = ["fold", "check", "call", "raise"]
+
+
+def make_state(
+    hero: list[str],
+    board: list[str],
+    pot: float,
+    to_call: float,
+    buttons: list[str],
+) -> GameState:
+    return GameState(
+        hero_cards=list(hero),
+        board_cards=list(board),
+        pot=float(pot),
+        to_call=float(to_call),
+        available_buttons=list(buttons),
+        turn_indicator_active=True,
+        is_hero_turn=True,
+        street=street_for_board(board),
+        fingerprint=turn_fingerprint(hero, board, pot, to_call),
+        issues=[],
+    )
+
+
+# Canonical scenarios (pot/call in bb).  Equity is far from every tier or
+# verdict boundary, so actions are stable regardless of the RNG seed.
+FLOP = (["Ah", "Kd"], ["Qs", "Jh", "2c"], 100, 50)          # ~62% -> strong
+FLOP_NUTS = (["As", "Ks"], ["Qs", "Js", "2s"], 100, 50)     # flopped ace-high flush -> nutted
+TURN_FREE = (["Ah", "Kd"], ["Qs", "Jh", "2c", "9d"], 390, 0)  # ~50% -> medium
+RIVER_WEAK_FREE = (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 0)      # ~11% -> weak
+RIVER_WEAK_FACING = (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 300)  # -EV Fold
+RIVER_WEAK_SMALL_BET = (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 20)  # ~11% vs 7.4% -> +EV Call
+PREFLOP_AA = (["As", "Ad"], [], 30, 0)
+
+
+def decide_fixed(hero, board, pot, to_call, buttons, *, bot="calling_station", seed=7, **kw):
+    state = make_state(hero, board, pot, to_call, buttons)
+    return decide(state, bot_type=bot, opponents=kw.pop("opponents", 1), iterations=kw.pop("iterations", 4000), rng=random.Random(seed), **kw)
+
+
+# ---------------------------------------------------------------------------
+# Intent classification
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("action", "bluff", "expected"),
+    [
+        ("Value Bet 50%–60% Pot", "Zero", "raise"),
+        ("Value Bet 65%–75% Pot", "Zero", "raise"),
+        ("Thin Value Bet 33%–45% Pot", "Zero", "raise"),
+        ("Overbet Value 100%–125% Pot", "Zero", "raise"),
+        ("Open-Raise / Iso-Raise for Value", "Zero", "raise"),
+        ("Open-Raise Big for Value", "Zero", "raise"),
+        ("Raise for Value; Call 3-Bets Light", "Low (~15%)", "raise"),
+        ("Open-Raise / 3-Bet for Value", "Low (~15%)", "raise"),
+        ("Steal Open-Raise (Fold to 3-Bet)", "High (~50%)", "raise"),
+        ("Stab 33%–50% Pot When Checked To", "High (~60% when checked to)", "raise"),
+        ("Bet 50%–60% Pot; Fold to Check-Raise", "Zero", "raise"),
+        ("Check-Fold (No Bluffs)", "Zero", "check"),
+        ("Check-Fold to Any Bet or Raise", "Zero", "check"),
+        ("Check Back (Showdown Value)", "Zero", "check"),
+        ("Check Back / Fold to Any Bet", "Zero", "check"),
+        ("Check-Call / Value-Raise", "Low (~10%)", "check"),
+        ("Check-Call Lighter (Bluff-Catch)", "Zero", "check"),
+        ("Check-Raise for Value (Trap)", "Zero", "check"),
+        ("Check to Induce Bluff, Then Raise", "Zero", "check"),
+        ("Slow-Play: Check-Call to Trap", "Zero", "check"),
+        ("Give Up / Fold to Any Bet", "Zero", "fold"),
+        ("Fold", "Zero", "fold"),
+        ("Fold to Big Pressure; Call Cheap in Position", "Zero", "fold"),
+        ("Fold to Bets; Stab Capped Check-Backs", "Low (~20%)", "fold"),
+        ("Call Cheap / Overlimp", "Zero", "call"),
+        ("Call One Bet / Probe Check-Backs", "Low (~15%)", "call"),
+        ("Call / Limp-Trap to Induce Bluffs", "Zero", "call"),
+        ("Limp-Trap / Flat then 3-Bet", "Zero", "call"),
+        # zero-bluff archetype: a bluff-type raise is never allowed
+        ("Stab 40%–50% Pot When Checked To", "Zero", "check"),
+        ("Steal Open-Raise (Fold to 3-Bet)", "Zero", "check"),
+        ("", "", "check"),
+        ("Unknown wording", "", "check"),
+    ],
+)
+def test_classify_intent(action: str, bluff: str, expected: str) -> None:
+    assert classify_intent(action, bluff) == expected
+
+
+def test_classify_intent_defined_for_every_playbook_cell() -> None:
+    for bot in BOT_TYPES:
+        for street in EXPLOIT_MATRIX[bot]:
+            for tier, cell in EXPLOIT_MATRIX[bot][street].items():
+                intent = classify_intent(cell["action"], cell["bluff_frequency"])
+                assert intent in ("raise", "call", "check", "fold"), (bot, street, tier)
+                # Zero-bluff cells never raise as a bluff (no stab / steal / bluff lines).
+                if "zero" in cell["bluff_frequency"].lower() and intent == "raise":
+                    text = cell["action"].lower()
+                    assert "stab" not in text and "steal" not in text and "bluff" not in text, (bot, street, tier, cell["action"])
+
+
+# ---------------------------------------------------------------------------
+# Raise sizing
+# ---------------------------------------------------------------------------
+
+def test_sizing_fraction_uses_range_midpoint_and_label_fallback() -> None:
+    assert sizing_fraction({"action": "Value Bet 50%–60% Pot", "sizing": "Medium"}) == 0.55
+    assert sizing_fraction({"action": "Value Bet 65%–75% Pot", "sizing": "Large"}) == 0.70
+    assert sizing_fraction({"action": "Thin Value Bet 33%–45% Pot", "sizing": "Small"}) == 0.39
+    assert sizing_fraction({"action": "Overbet Value 100%–125% Pot", "sizing": "Overbet"}) == 1.125
+    # no explicit percentage -> sizing label
+    assert sizing_fraction({"action": "Open-Raise Big for Value", "sizing": "Large"}) == 0.75
+    assert sizing_fraction({"action": "Open-Raise for Value", "sizing": "Small"}) == 0.35
+    assert sizing_fraction({"action": "Raise for Value", "sizing": "Medium"}) == 0.55
+    assert sizing_fraction({"action": "Raise for Value", "sizing": "Overbet"}) == 1.10
+    assert sizing_fraction({"action": "Raise for Value", "sizing": "None"}) == 0.50
+    assert sizing_fraction({}) == 0.50
+
+
+@pytest.mark.parametrize(
+    ("raw", "pot", "to_call", "expected"),
+    [
+        (55.0, 100, 50, 55.0),
+        (0.2, 100, 0, 1.0),        # lower bound: at least 1 bb
+        (0.1, 0.2, 0, 1.0),        # micro pot -> still at least 1 bb
+        (500.0, 100, 0, 150.0),    # upper bound: 1.5x pot
+        (55.0, 100, 200, 200.0),   # a raise must at least match the call
+        (500.0, 100, 300, 300.0),  # call amount dominates the pot cap
+        (55.0, 0, 0, 1.0),
+        (-5.0, 100, 0, 1.0),
+        (112.5, 100, 0, 112.5),
+    ],
+)
+def test_clamp_raise_amount(raw: float, pot: float, to_call: float, expected: float) -> None:
+    assert clamp_raise_amount(raw, pot, to_call) == expected
+
+
+def test_raise_amount_reports_clamping() -> None:
+    assert raise_amount(100, 50, {"action": "Value Bet 50%–60% Pot", "sizing": "Medium"}) == (55.0, 0.55, False)
+    assert raise_amount(100, 50, {"action": "Overbet Value 100%–125% Pot", "sizing": "Overbet"}) == (112.5, 1.125, False)
+    assert raise_amount(1000, 0, {"action": "X", "sizing": "Overbet"}) == (1100.0, 1.10, False)
+    amount, fraction, clamped = raise_amount(0.2, 0, {"action": "Thin Value Bet 33%–45% Pot", "sizing": "Small"})
+    assert (amount, fraction, clamped) == (1.0, 0.39, True)
+
+
+# ---------------------------------------------------------------------------
+# Core mapping rules
+# ---------------------------------------------------------------------------
+
+def test_value_bet_maps_to_raise_with_pot_percentage_amount() -> None:
+    d = decide_fixed(*FLOP, ALL_BUTTONS, bot="calling_station")
+    assert d["street"] == "Flop" and d["tier"] == "strong"
+    assert d["exploit"] == EXPLOIT_MATRIX["calling_station"]["Flop"]["strong"]
+    assert d["exploit"]["action"] == "Value Bet 50%–60% Pot"
+    assert d["verdict"] == "+EV Call"
+    assert d["action"] == "raise" and d["amount"] == 55.0
+    assert d["sizing_fraction"] == 0.55
+    assert d["bot_type"] == "calling_station" and d["intent"] == "raise"
+    assert d["notes"] == []
+    assert d["reasoning"] == d["exploit"]["reasoning"]
+
+
+def test_turn_thin_value_and_preflop_open_raise_sizing() -> None:
+    turn = decide_fixed(*TURN_FREE, ["fold", "check", "raise"], bot="calling_station")
+    assert turn["verdict"].startswith("Free Check") and turn["tier"] == "medium"
+    assert turn["action"] == "raise" and turn["amount"] == 152.1  # 390 * 0.39
+
+    pre = decide_fixed(*PREFLOP_AA, ["fold", "check", "raise"], bot="calling_station")
+    assert pre["street"] == "Preflop" and pre["tier"] == "nutted"
+    assert pre["action"] == "raise" and pre["amount"] == 22.5  # 30 * 0.75 (Large label)
+
+
+def test_spec_example_cell_calling_station_flop_nutted() -> None:
+    d = decide_fixed(*FLOP_NUTS, ALL_BUTTONS, bot="calling_station")
+    assert d["tier"] == "nutted" and d["equity_pct"] >= 75.0
+    assert d["exploit"]["action"] == "Value Bet 65%–75% Pot"
+    assert d["exploit"]["sizing"] == "Large"
+    assert d["exploit"]["bluff_frequency"] == "Zero"
+    assert d["exploit"]["reasoning"] == (
+        "Calling stations over-call with weak pairs and draws; maximize value and never bluff."
+    )
+    assert d["action"] == "raise" and d["amount"] == 70.0  # 100 * 0.70
+
+
+def test_calling_station_never_bluffs_across_streets_and_seeds() -> None:
+    spots = [
+        (["Ah", "Kd"], ["Qs", "Jh", "2c"], 100, 50),
+        (FLOP_NUTS[0], FLOP_NUTS[1], 100, 50),
+        (["9h", "8h"], ["Ks", "Qd", "2c"], 100, 50),
+        (["Ah", "Kd"], ["Qs", "Jh", "2c", "9d"], 390, 0),
+        (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 0),
+        (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 300),
+        (["As", "Ad"], [], 30, 0),
+        (["7h", "2s"], [], 30, 45),
+    ]
+    value_words = ("value",)
+    for hero, board, pot, to_call in spots:
+        for seed in range(6):
+            for buttons in (ALL_BUTTONS, ["fold", "call", "raise"], ["fold", "check", "raise"]):
+                d = decide_fixed(hero, board, pot, to_call, buttons, bot="calling_station", seed=seed, iterations=800)
+                assert d["exploit"]["bluff_frequency"] == "Zero"
+                if d["action"] == "raise":
+                    assert any(w in d["exploit"]["action"].lower() for w in value_words), d["exploit"]["action"]
+                    assert d["exploit"]["action"].lower().startswith(("value", "thin value", "overbet value", "open-raise"))
+                if d["action"] == "fold":
+                    assert to_call > 0
+
+
+def test_never_folds_when_check_is_free() -> None:
+    # Weak hand, checked to, fold + check available -> check
+    d = decide_fixed(*RIVER_WEAK_FREE, ["fold", "check", "raise"], bot="calling_station")
+    assert d["intent"] == "fold" and d["action"] == "check"
+    assert any("free check" in n for n in d["notes"])
+    # Weak hand, checked to, only a Fold button exists -> refuse to act
+    d = decide_fixed(*RIVER_WEAK_FREE, ["fold"], bot="calling_station")
+    assert d["action"] == "none"
+    assert any("refusing to fold" in n for n in d["notes"])
+    # Works for every archetype and many seeds
+    for bot in BOT_TYPES:
+        for seed in range(4):
+            d = decide_fixed(*RIVER_WEAK_FREE, ["fold", "check"], bot=bot, seed=seed, iterations=1200)
+            assert d["action"] == "check", (bot, seed, d["action"], d["exploit"]["action"])
+            assert d["to_call"] == 0.0
+
+
+def test_stray_check_button_is_ignored_when_facing_a_bet() -> None:
+    # Even if the DOM exposes both Check and Call while to_call > 0, the bot
+    # must never "check" into a bet; LAG's check-call line becomes a call.
+    d = decide_fixed(*FLOP, ALL_BUTTONS, bot="lag")
+    assert d["to_call"] == 50.0 and d["action"] == "call"
+    # Calling station raise intent with every button present still raises.
+    d = decide_fixed(*FLOP, ALL_BUTTONS, bot="calling_station")
+    assert d["action"] == "raise"
+
+
+def test_minus_ev_fold_folds_when_facing_a_bet_for_every_archetype() -> None:
+    for bot in BOT_TYPES:
+        d = decide_fixed(*RIVER_WEAK_FACING, ALL_BUTTONS, bot=bot, seed=3)
+        assert d["verdict"] == "-EV Fold" and d["verdict_tone"] == "minus_ev", (bot, d["verdict"])
+        assert d["to_call"] > 0 and d["action"] == "fold", (bot, d["action"], d["exploit"]["action"])
+
+
+def test_call_and_check_lines() -> None:
+    # LAG flop strong = "Check-Call / Value-Raise": facing a bet -> call, checked to -> check
+    facing = decide_fixed(*FLOP, ALL_BUTTONS, bot="lag")
+    assert facing["exploit"]["action"] == "Check-Call / Value-Raise"
+    assert facing["action"] == "call"
+    checked_to = decide_fixed(FLOP[0], FLOP[1], 100, 0, ALL_BUTTONS, bot="lag")
+    assert checked_to["action"] == "check"
+
+    # Calling station turn medium facing a bet (check unavailable) -> call if not -EV
+    turn_call = decide_fixed(*TURN_FREE, ["fold", "call"], bot="calling_station")
+    assert turn_call["action"] == "call"
+
+    # Nit river weak, checked to: "Stab 33%–50% Pot When Checked To" (a sanctioned bluff stab)
+    stab = decide_fixed(*RIVER_WEAK_FREE, ALL_BUTTONS, bot="nit")
+    assert stab["exploit"]["action"] == "Stab 33%–50% Pot When Checked To"
+    assert stab["action"] == "raise" and stab["amount"] == 103.8  # 250 * 0.415
+
+
+def test_stab_only_fires_when_checked_to() -> None:
+    # Nit river weak facing a tiny bet: no longer a stab; +EV call by verdict -> call
+    d = decide_fixed(*RIVER_WEAK_SMALL_BET, ALL_BUTTONS, bot="nit")
+    assert d["verdict"] in ("+EV Call", "Marginal Call")
+    assert d["exploit"]["action"] == "Stab 33%–50% Pot When Checked To"
+    assert d["intent"] == "call" and d["action"] == "call"
+    assert any("only applies when checked to" in n for n in d["notes"])
+
+
+# ---------------------------------------------------------------------------
+# Button availability + fallbacks
+# ---------------------------------------------------------------------------
+
+def test_raise_falls_back_raise_to_call_to_check_to_fold() -> None:
+    # raise missing -> call
+    d = decide_fixed(*FLOP, ["fold", "call"], bot="calling_station")
+    assert d["intent"] == "raise" and d["action"] == "call" and d["amount"] is None
+    assert any("raise button unavailable" in n for n in d["notes"])
+    # raise + call missing, checked to -> check
+    d = decide_fixed(*TURN_FREE, ["fold", "check"], bot="calling_station")
+    assert d["intent"] == "raise" and d["action"] == "check" and d["amount"] is None
+    # raise + call + check missing, facing a bet -> fold
+    d = decide_fixed(*FLOP, ["fold"], bot="calling_station")
+    assert d["intent"] == "raise" and d["action"] == "fold" and d["amount"] is None
+    # nothing available -> none
+    d = decide_fixed(*FLOP, [], bot="calling_station")
+    assert d["action"] == "none" and d["amount"] is None
+    # call intent without a call button, facing a bet -> fold
+    d = decide_fixed(*FLOP, ["fold", "raise"], bot="lag")
+    assert d["intent"] == "check" and d["action"] == "fold"
+
+
+def test_chosen_action_is_always_available() -> None:
+    spots = [FLOP, FLOP_NUTS, TURN_FREE, RIVER_WEAK_FREE, RIVER_WEAK_FACING, PREFLOP_AA]
+    button_sets = [ALL_BUTTONS, ["fold", "call"], ["fold", "check"], ["fold"], [], ["call", "raise"], ["fold", "check", "raise"], ["check"]]
+    for bot in BOT_TYPES:
+        for hero, board, pot, to_call in spots:
+            for buttons in button_sets:
+                d = decide_fixed(hero, board, pot, to_call, buttons, bot=bot, seed=11, iterations=600)
+                assert d["action"] in buttons + ["none"], (bot, buttons, d["action"])
+                if d["action"] == "raise":
+                    assert "raise" in buttons and d["amount"] is not None
+                    low = max(1.0, to_call)
+                    high = max(low, pot * 1.5)
+                    assert low <= d["amount"] <= high
+                else:
+                    assert d["amount"] is None
+                if d["action"] == "fold":
+                    assert to_call > 0, (bot, buttons, d["exploit"]["action"])
+                if to_call == 0 and "check" in buttons:
+                    assert d["action"] != "fold"
+
+
+# ---------------------------------------------------------------------------
+# Determinism, input forms, validation
+# ---------------------------------------------------------------------------
+
+def test_decide_is_deterministic_for_a_seed_and_accepts_dict_state() -> None:
+    state = make_state(*FLOP, ALL_BUTTONS)
+    a = decide(state, bot_type="calling_station", iterations=4000, rng=random.Random(123))
+    b = decide(state.as_dict(), bot_type="calling_station", iterations=4000, rng=random.Random(123))
+    assert a == b
+    assert a["fingerprint"] == state.fingerprint
+    assert a["iterations"] == 4000
+
+    # a raw dict without fingerprint still gets one
+    raw = {"hero_cards": FLOP[0], "board_cards": FLOP[1], "pot": 100, "to_call": 50, "available_buttons": ALL_BUTTONS}
+    c = decide(raw, bot_type="calling_station", iterations=4000, rng=random.Random(123))
+    assert c["action"] == "raise" and c["fingerprint"]
+
+
+def test_bot_type_changes_the_playbook_and_action() -> None:
+    cs = decide_fixed(*FLOP, ALL_BUTTONS, bot="calling_station")
+    lag = decide_fixed(*FLOP, ALL_BUTTONS, bot="lag")
+    assert cs["action"] == "raise" and lag["action"] == "call"
+    assert cs["exploit"] != lag["exploit"]
+    zig = decide_fixed(*FLOP, ALL_BUTTONS, bot="tag")
+    assert zig["exploit"] == get_exploit("tag", "Flop", zig["equity_pct"]) and zig["tier"] == "strong"
+    assert zig["exploit"]["action"] == "Value Bet 50%–65% Pot"
+    assert zig["action"] == "raise" and zig["amount"] == 57.5  # 100 * 0.575
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"bot_type": "maniac"}, "Unknown bot_type"),
+        ({"hero_cards": ["Ah"]}, "exactly 2"),
+        ({"hero_cards": ["Ah", "Kd", "Qc"]}, "exactly 2"),
+        ({"board_cards": ["Qs", "Jh"]}, "0, 3, 4 or 5"),
+        ({"board_cards": ["Qs", "Jh", "2c", "9d", "4c", "7s"]}, "0, 3, 4 or 5"),
+        ({"hero_cards": ["Ah", "Kd"], "board_cards": ["Qs", "Jh", "Ah"]}, "duplicate"),
+        ({"opponents": 0}, "opponents"),
+        ({"opponents": 9}, "opponents"),
+        ({"iterations": 0}, "iterations"),
+    ],
+)
+def test_decide_rejects_invalid_input(kwargs: dict, message: str) -> None:
+    payload = {
+        "hero_cards": ["Ah", "Kd"],
+        "board_cards": ["Qs", "Jh", "2c"],
+        "pot": 100,
+        "to_call": 50,
+        "available_buttons": ALL_BUTTONS,
+    }
+    payload.update(kwargs)
+    bot_type = payload.pop("bot_type", "calling_station")
+    opponents = payload.pop("opponents", 1)
+    iterations = payload.pop("iterations", DEFAULT_ITERATIONS)
+    with pytest.raises(ValueError, match=message):
+        decide(payload, bot_type=bot_type, opponents=opponents, iterations=iterations, rng=random.Random(1))
+
+
+def test_default_iterations_constant_is_2500() -> None:
+    assert DEFAULT_ITERATIONS == 2500
