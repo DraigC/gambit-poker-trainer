@@ -427,6 +427,97 @@ def turn_fingerprint(
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
+OPPONENT_STATUSES = ("FOLD", "CHECK", "CALL", "BET", "RAISE", "ALL-IN")
+_STATUS_ALIASES: dict[str, str] = {
+    "FOLD": "FOLD", "FOLDS": "FOLD", "FOLDED": "FOLD",
+    "CHECK": "CHECK", "CHECKS": "CHECK", "CHECKED": "CHECK",
+    "CALL": "CALL", "CALLS": "CALL", "CALLED": "CALL",
+    "BET": "BET", "BETS": "BET",
+    "RAISE": "RAISE", "RAISES": "RAISE",
+    "ALL-IN": "ALL-IN", "ALL IN": "ALL-IN", "ALLIN": "ALL-IN", "ALL_IN": "ALL-IN",
+}
+
+
+def normalize_opponent_status(raw: Any) -> str:
+    """Normalise a seat action label to FOLD/CHECK/CALL/BET/RAISE/ALL-IN."""
+    if not isinstance(raw, str):
+        return ""
+    text = " ".join(raw.strip().upper().split())
+    if not text:
+        return ""
+    if text in _STATUS_ALIASES:
+        return _STATUS_ALIASES[text]
+    for needle in ("ALL-IN", "ALL IN", "ALLIN", "RAISE", "CALL", "CHECK", "BET", "FOLD"):
+        start = 0
+        while True:
+            idx = text.find(needle, start)
+            if idx < 0:
+                break
+            before_ok = idx == 0 or not text[idx - 1].isalpha()
+            end = idx + len(needle)
+            after_ok = end == len(text) or not text[end].isalpha()
+            if before_ok and after_ok:
+                return _STATUS_ALIASES.get(needle, needle)
+            start = idx + 1
+    return ""
+
+
+@dataclass
+class OpponentSeat:
+    """One non-hero seat observed in the DOM snapshot."""
+
+    seat_name: str = ""
+    status: str = ""
+    revealed_cards: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "seat_name": self.seat_name,
+            "status": self.status,
+            "revealed_cards": list(self.revealed_cards),
+        }
+
+
+def parse_opponents(snapshot: Mapping[str, Any] | None) -> list[OpponentSeat]:
+    """Parse non-hero seats (name, action status, revealed face-up cards).
+
+    Cards are decoded from element descriptors via ``cards_from_element_info``
+    (which handles Gambit's unlabelled SVG face ``src`` data URIs through
+    ``parse_svg_card``).  Card backs yield an empty ``revealed_cards`` list.
+    Never raises on malformed snapshots.
+    """
+    if not isinstance(snapshot, Mapping):
+        return []
+    raw_opponents = snapshot.get("opponents")
+    if not isinstance(raw_opponents, (list, tuple)):
+        return []
+    out: list[OpponentSeat] = []
+    for item in raw_opponents:
+        if not isinstance(item, Mapping):
+            continue
+        if _flag(item, "is_hero", False):
+            continue
+        seat_name = _as_text(item.get("seat_name") or item.get("name") or "").strip()
+        if not seat_name or seat_name.strip().lower() in ("hero", "you"):
+            continue
+        status = normalize_opponent_status(item.get("status") or item.get("raw_status") or "")
+        raw_cards: Any = None
+        for key in ("card_infos", "revealed_card_infos", "revealed_cards", "cards"):
+            if key in item and item.get(key) is not None:
+                raw_cards = item.get(key)
+                break
+        cards: list[str] = []
+        if raw_cards is not None:
+            if isinstance(raw_cards, (str, bytes)):
+                cards = cards_from_element_info(raw_cards.decode() if isinstance(raw_cards, bytes) else raw_cards)
+            elif isinstance(raw_cards, Iterable):
+                for card_info in raw_cards:
+                    cards.extend(cards_from_element_info(card_info))
+        cards = dedupe_cards(cards)[:2]
+        out.append(OpponentSeat(seat_name=seat_name, status=status, revealed_cards=cards))
+    return out
+
+
 @dataclass
 class GameState:
     hero_cards: list[str] = field(default_factory=list)
@@ -439,6 +530,7 @@ class GameState:
     street: str = "Unknown"
     fingerprint: str = ""
     issues: list[str] = field(default_factory=list)
+    opponents: list[OpponentSeat] = field(default_factory=list)
 
     @property
     def valid(self) -> bool:
@@ -678,4 +770,5 @@ def parse_game_state(snapshot: Mapping[str, Any] | None) -> GameState:
         street=street_for_board(board),
         fingerprint=turn_fingerprint(hero, board, pot, to_call),
         issues=issues,
+        opponents=parse_opponents(snap),
     )

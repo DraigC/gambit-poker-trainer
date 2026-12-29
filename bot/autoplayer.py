@@ -29,7 +29,7 @@ import signal
 import sys
 import time
 from collections import deque
-from typing import Any, Mapping, TextIO
+from typing import Any, Iterable, Mapping, TextIO
 
 from bot import browser as browser_mod
 from bot.decision import (
@@ -39,8 +39,14 @@ from bot.decision import (
     DEFAULT_OPPONENTS,
     decide,
 )
-from bot.parser import GameState, parse_game_state
+from bot.parser import GameState, OpponentSeat, parse_game_state
 from engine.exploits import ARCHETYPES, BOT_TYPES
+from engine.profiler import (
+    DEFAULT_MIN_HANDS,
+    BotProfiler,
+    classify_bot,
+    format_learned_stats,
+)
 
 DEFAULT_POLL_MS = 800
 MIN_POLL_MS = 50
@@ -136,7 +142,14 @@ class HudPrinter:
     def reset_status(self) -> None:
         self._last_status = None
 
-    def hud(self, state: GameState, decision: Mapping[str, Any], *, live: bool) -> None:
+    def hud(
+        self,
+        state: GameState,
+        decision: Mapping[str, Any],
+        *,
+        live: bool,
+        profile_info: Mapping[str, Any] | None = None,
+    ) -> None:
         self._last_status = None
         mode = "LIVE" if live else "DRY-RUN"
         street = (state.street or decision.get("street") or "?").upper()
@@ -160,6 +173,13 @@ class HudPrinter:
         self.emit(head)
 
         label = ARCHETYPES[decision["bot_type"]]["label"]
+        vs_txt = f"vs {label}"
+        if profile_info:
+            seat_name = str(profile_info.get("seat_name") or profile_info.get("name") or "Bot")
+            profile = profile_info.get("profile") or profile_info
+            learned_type = str(profile_info.get("bot_type") or decision["bot_type"])
+            learned_label = ARCHETYPES.get(learned_type, {}).get("label", learned_type)
+            vs_txt = f"vs {seat_name} (learned: {learned_label}, {format_learned_stats(profile)})"
         tier = TIER_LABELS.get(decision["tier"], decision["tier"])
         ev = float(decision["ev_bb"])
         ev_txt = ("+" if ev > 0 else "−" if ev < 0 else "") + f"{abs(ev):.2f}"
@@ -168,7 +188,7 @@ class HudPrinter:
         verdict_color = {"plus_ev": "green", "marginal": "yellow", "minus_ev": "red", "free": "cyan"}.get(tone, "white")
         self.emit(
             self.paint("       ", "dim")
-            + self.paint(f"vs {label}", "bold")
+            + self.paint(vs_txt, "bold")
             + f" · {tier} | EV {ev_txt} bb | "
             + self.paint(verdict, verdict_color, "bold")
         )
@@ -429,6 +449,7 @@ class AutoPlayer:
         printer: HudPrinter | None = None,
         rng: random.Random | None = None,
         iterations: int = DEFAULT_ITERATIONS,
+        profiler: BotProfiler | None = None,
     ) -> None:
         self.args = args
         self.selectors = dict(selectors) if selectors is not None else browser_mod.load_selectors()
@@ -444,6 +465,114 @@ class AutoPlayer:
         self._last_rebuy_at: float | None = None
         self._rebuy_dry_run_logged = False
         self._prev_handlers: dict[int, Any] = {}
+        self.auto_profile = bool(getattr(args, "auto_profile", True))
+        profiles_path = getattr(args, "profiles_path", None)
+        self.profiler = profiler if profiler is not None else BotProfiler(profiles_path)
+        self._hand_seq = 0
+        self._hand_id: str | None = None
+        self._last_hero_cards: tuple[str, ...] | None = None
+        self._last_street_idx = -1
+        self._last_board_len = 0
+
+    # -- opponent profiling ------------------------------------------------
+    @staticmethod
+    def _seat_data(seat: Any) -> tuple[str, str, list[str]]:
+        if isinstance(seat, OpponentSeat):
+            return seat.seat_name, seat.status, list(seat.revealed_cards)
+        if isinstance(seat, Mapping):
+            name = str(seat.get("seat_name") or seat.get("name") or "")
+            status = str(seat.get("status") or "")
+            cards = seat.get("revealed_cards") or seat.get("cards") or []
+            return name, status, list(cards) if isinstance(cards, Iterable) else []
+        return (
+            str(getattr(seat, "seat_name", "") or ""),
+            str(getattr(seat, "status", "") or ""),
+            list(getattr(seat, "revealed_cards", []) or []),
+        )
+
+    def _hand_id_for_state(self, state: GameState) -> str:
+        """Return a stable hand id across streets, rolling over on a new hand."""
+        street_idx = {"Preflop": 0, "Flop": 1, "Turn": 2, "River": 3}.get(state.street, 0)
+        hero = tuple(state.hero_cards)
+        board_len = len(state.board_cards)
+        new_hand = self._hand_id is None
+        if self._last_hero_cards is not None and hero != self._last_hero_cards:
+            new_hand = True
+        if board_len == 0 and self._last_board_len > 0:
+            new_hand = True
+        if street_idx < self._last_street_idx:
+            new_hand = True
+        if new_hand:
+            self._hand_seq += 1
+            self._hand_id = f"h{self._hand_seq}"
+        self._last_hero_cards = hero
+        self._last_street_idx = street_idx
+        self._last_board_len = board_len
+        return self._hand_id
+
+    def _observe_opponents(self, state: GameState) -> None:
+        """Feed every observed non-hero seat into the persistent profiler."""
+        if not self.auto_profile or not state.opponents:
+            return
+        hand_id = self._hand_id_for_state(state)
+        before = self.profiler.profiles
+        for seat in state.opponents:
+            seat_name, status, cards = self._seat_data(seat)
+            if not seat_name:
+                continue
+            self.profiler.observe(
+                seat_name,
+                status,
+                hand_id=hand_id,
+                street=state.street,
+                facing_bet=state.to_call > 0,
+                revealed_cards=cards,
+                board_cards=state.board_cards,
+                save=False,
+            )
+        if self.profiler.auto_save and self.profiler.profiles != before:
+            self.profiler.save()
+
+    def _profile_target(self, state: GameState) -> tuple[Any | None, dict[str, int] | None, str, dict[str, Any] | None]:
+        """Pick the most-observed active opponent and its playbook archetype.
+
+        Returns ``(seat, profile, bot_type, profile_info)``.  ``profile_info`` is
+        only populated once the selected opponent has reached ``min_hands`` so
+        the HUD can show the learned tag (and old static HUD lines stay intact).
+        """
+        fallback = self.args.bot_type
+        if not self.auto_profile:
+            return None, None, fallback, None
+        active = [
+            seat for seat in state.opponents
+            if self._seat_data(seat)[1].strip().upper() != "FOLD"
+        ]
+        if not active:
+            return None, None, fallback, None
+        best_seat: Any = None
+        best_name = ""
+        best_profile: dict[str, int] | None = None
+        best_score: tuple[int, int] | None = None
+        for seat in active:
+            seat_name, _status, _cards = self._seat_data(seat)
+            if not seat_name:
+                continue
+            profile = self.profiler.get(seat_name)
+            learned = 1 if profile["hands_seen"] >= DEFAULT_MIN_HANDS else 0
+            score = (profile["hands_seen"], learned)
+            if best_score is None or score > best_score:
+                best_seat, best_name, best_profile, best_score = seat, seat_name, profile, score
+        if best_seat is None or best_profile is None:
+            return None, None, fallback, None
+        bot_type = classify_bot(best_profile, fallback, min_hands=DEFAULT_MIN_HANDS)
+        profile_info: dict[str, Any] | None = None
+        if best_profile["hands_seen"] >= DEFAULT_MIN_HANDS:
+            profile_info = {
+                "seat_name": best_name,
+                "profile": best_profile,
+                "bot_type": bot_type,
+            }
+        return best_seat, best_profile, bot_type, profile_info
 
     # -- signals -----------------------------------------------------------
     def _handle_signal(self, signum: int, frame: Any) -> None:  # noqa: ARG002
@@ -553,6 +682,7 @@ class AutoPlayer:
         self._rebuy_dry_run_logged = False
 
         state = parse_game_state(raw)
+        self._observe_opponents(state)
         if not state.is_hero_turn:
             self.printer.status(
                 f"waiting for hero turn (indicator={state.turn_indicator_active}, "
@@ -566,15 +696,16 @@ class AutoPlayer:
             self.printer.status(f"holding turn {state.fingerprint}: already handled, waiting for the table to update")
             return {"status": "held"}
 
+        _target_seat, _target_profile, bot_type, profile_info = self._profile_target(state)
         decision = decide(
             state,
-            bot_type=args.bot_type,
+            bot_type=bot_type,
             opponents=args.opponents,
             iterations=self.iterations,
             rng=self.rng,
         )
         live = bool(args.live)
-        self.printer.hud(state, decision, live=live)
+        self.printer.hud(state, decision, live=live, profile_info=profile_info)
         if getattr(args, "json_out", False):
             self.printer.json_line({"mode": "live" if live else "dry-run", "state": state.as_dict(), "decision": dict(decision)})
 
@@ -596,6 +727,8 @@ class AutoPlayer:
 
         raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
         state2 = parse_game_state(raw2) if isinstance(raw2, dict) and not raw2.get("_error") else None
+        if state2 is not None:
+            self._observe_opponents(state2)
         if state2 is None or not state2.is_hero_turn or state2.fingerprint != state.fingerprint:
             self.printer.warn("table changed during the thinking delay; aborting click and re-evaluating")
             return {"status": "changed"}
@@ -725,6 +858,20 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--max-rebuys", type=int, default=DEFAULT_MAX_REBUYS,
         help=f"maximum automatic rebuys per run; 0 = unlimited (default: {DEFAULT_MAX_REBUYS})",
+    )
+    profiling = ap.add_mutually_exclusive_group()
+    profiling.add_argument(
+        "--auto-profile", dest="auto_profile", action="store_true",
+        help="learn each bot's style from observed play and auto-pick the counter-archetype (default)",
+    )
+    profiling.add_argument(
+        "--no-auto-profile", dest="auto_profile", action="store_false",
+        help="disable opponent profiling; always use the static --bot-type",
+    )
+    ap.set_defaults(auto_profile=True)
+    ap.add_argument(
+        "--profiles-path", default=None,
+        help="bot profile JSON path (default: storage/bot_profiles.json or GAMBIT_BOT_PROFILES_PATH)",
     )
     return ap
 

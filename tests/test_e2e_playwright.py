@@ -33,6 +33,7 @@ from bot.autoplayer import (
     execute_action,
 )
 from engine.exploits import EXPLOIT_MATRIX
+from engine.profiler import BotProfiler
 from tests.conftest import (
     MOCK_HTML,
     PROJECT_ROOT,
@@ -298,6 +299,82 @@ def test_gambit_captured_dom_selectors_extraction_and_raise_action() -> None:
         browser.close()
 
 
+def test_browser_extracts_opponent_seats_and_revealed_svg_cards() -> None:
+    faces = json.loads((PROJECT_ROOT / "tests" / "fixtures" / "gambit_face_cards.json").read_text(encoding="utf-8"))
+    card_back = "/assets/assets/poker/cards/card-back.53f2dffb3f07c154847390d1e134e71a.png"
+    html = f"""<!doctype html><html><body>
+<style>
+  body {{ margin: 20px; font: 14px sans-serif; }}
+  img {{ display: inline-block; width: 54px; height: 70px; }}
+  div {{ min-height: 16px; }}
+</style>
+<div data-testid="board-cards">
+  <div data-testid="board-card-0"><img src="{faces['Qh']}" alt=""></div>
+  <div data-testid="board-card-1"><img src="{faces['6d']}" alt=""></div>
+  <div data-testid="board-card-2"><img src="{faces['5s']}" alt=""></div>
+</div>
+<div data-testid="hero-seat-block">
+  <div><div>ACTION</div></div>
+  <div data-testid="seat-stack">198</div>
+  <button data-testid="hero-cards-press" type="button">
+    <img src="{faces['8d']}" alt=""><img src="{faces['9d']}" alt="">
+  </button>
+</div>
+<div class="seat" id="opp-wendy">
+  <span class="seat-name">Wendy</span>
+  <span class="seat-status">RAISE</span>
+  <div data-testid="seat-stack">200</div>
+  <div><img src="{faces['Qh']}" alt=""><img src="{faces['8d']}" alt=""></div>
+</div>
+<div class="seat" id="opp-bobby">
+  <span class="seat-name">Bobby</span>
+  <span class="seat-status">FOLD</span>
+  <div data-testid="seat-stack">150</div>
+  <div><img src="{card_back}" alt=""><img src="{card_back}" alt=""></div>
+</div>
+<div id="actions">
+  <div tabindex="0"><div>Fold</div></div>
+  <div tabindex="0"><div>Check</div></div>
+  <div tabindex="0"><div>Bet: 3</div></div>
+</div>
+</body></html>"""
+    selectors = browser_mod.load_selectors()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1200, "height": 900})
+        page.set_content(html, wait_until="domcontentloaded")
+        state = parse_game_state(browser_mod.extract_snapshot(page, selectors))
+        assert [(o.seat_name, o.status, o.revealed_cards) for o in state.opponents] == [
+            ("Wendy", "RAISE", ["Qh", "8d"]),
+            ("Bobby", "FOLD", []),
+        ]
+        browser.close()
+
+
+def test_mock_table_renders_opponent_seats_and_revealed_cards(mock_server: MockGambitServer) -> None:
+    selectors = browser_mod.load_selectors()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1200, "height": 900})
+        page.goto(mock_server.url("flop"))
+        page.evaluate(
+            """() => window.__mock.set({
+                opponents: [
+                    {name: 'Wendy', status: 'RAISE', cards: ['Ah', 'Kd']},
+                    {name: 'Bobby', status: 'FOLD', cards: []}
+                ]
+            })"""
+        )
+        snap = browser_mod.extract_snapshot(page, selectors)
+        state = parse_game_state(snap)
+        assert [(o.seat_name, o.status, o.revealed_cards) for o in state.opponents] == [
+            ("Wendy", "RAISE", ["Ah", "Kd"]),
+            ("Bobby", "FOLD", []),
+        ]
+        assert [b["text"] for b in snap["visible_buttons"]] == ["Fold", "Call 50", "Raise"]
+        browser.close()
+
+
 # ---------------------------------------------------------------------------
 # 2. --dry-run
 # ---------------------------------------------------------------------------
@@ -345,6 +422,62 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
     assert "[live]" not in out and "clicked" not in out
     assert mock_server.snapshot_actions() == []
     assert "auto-player finished; browser closed" in out
+
+
+def test_dry_run_learned_profile_overrides_static_bot_type(
+    mock_server: MockGambitServer, tmp_path: Path
+) -> None:
+    profile_dir = profile(tmp_path, "prof_auto")
+    profiles_path = profile_dir.parent / (profile_dir.name + "_bot_profiles.json")
+    profiler = BotProfiler(profiles_path)
+    # Nine prior hands + the hand observed on this run reach the 10-hand
+    # threshold and classify the mock's default bot as a LAG.
+    for _ in range(9):
+        profiler.record_hand(
+            "Gambit Bot", vpip=True, aggressive=True, bets_raises=3, calls=1, save=False,
+        )
+    profiler.save()
+    res = run_bot(
+        "--dry-run", "--once", "--url", mock_server.url("flop"),
+        "--bot-type", "calling_station", "--seed", "7", "--json", "--poll-ms", "100",
+        profile_dir=profile_dir,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "Traceback" not in out
+    assert "vs Gambit Bot (learned: LAG, 10h | VPIP 90% AF 2.7 Bluff 0%)" in out
+    records = parse_json_lines(out)
+    assert len(records) == 1
+    dec = records[0]["decision"]
+    assert dec["bot_type"] == "lag"
+    assert dec["exploit"] == EXPLOIT_MATRIX["lag"]["Flop"]["strong"]
+    # The run persisted updated observation counters to the isolated file.
+    reloaded = BotProfiler(profiles_path)
+    assert reloaded.get("Gambit Bot")["hands_seen"] == 10
+    assert reloaded.get("Gambit Bot")["calls"] == 10
+
+
+def test_dry_run_no_auto_profile_keeps_static_bot_type(
+    mock_server: MockGambitServer, tmp_path: Path
+) -> None:
+    profile_dir = profile(tmp_path, "prof_auto_off")
+    profiles_path = profile_dir.parent / (profile_dir.name + "_bot_profiles.json")
+    profiler = BotProfiler(profiles_path)
+    for _ in range(10):
+        profiler.record_hand(
+            "Gambit Bot", vpip=True, aggressive=True, bets_raises=10, calls=5, save=False,
+        )
+    profiler.save()
+    res = run_bot(
+        "--dry-run", "--once", "--url", mock_server.url("flop"),
+        "--bot-type", "calling_station", "--no-auto-profile", "--seed", "7", "--json",
+        "--poll-ms", "100", profile_dir=profile_dir,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "Traceback" not in out
+    assert "learned:" not in out and "vs Calling Station · Strong" in out
+    assert parse_json_lines(out)[0]["decision"]["bot_type"] == "calling_station"
 
 
 def test_dry_run_default_mode_and_bot_type_switch(mock_server: MockGambitServer, tmp_path: Path) -> None:
@@ -946,6 +1079,7 @@ def test_run_bot_sh_is_executable_and_forwards_arguments() -> None:
     for flag in (
         "--inspect", "--dry-run", "--live", "--bot-type", "--opponents", "--poll-ms", "--url",
         "--browser-path", "--auto-rebuy", "--no-auto-rebuy", "--max-rebuys",
+        "--auto-profile", "--no-auto-profile", "--profiles-path",
     ):
         assert flag in out, f"{flag} missing from run_bot.sh --help"
     assert "--dry-run" in out and "default" in out.lower()
@@ -958,6 +1092,7 @@ def test_cli_help_lists_spec_flags_and_defaults() -> None:
     for flag in (
         "--inspect", "--dry-run", "--live", "--bot-type", "--opponents", "--poll-ms", "--url",
         "--browser-path", "--auto-rebuy", "--no-auto-rebuy", "--max-rebuys",
+        "--auto-profile", "--no-auto-profile", "--profiles-path",
     ):
         assert flag in out
     assert DEFAULT_POLL_MS == 800 and DEFAULT_ITERATIONS == 2500

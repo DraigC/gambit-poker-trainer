@@ -55,6 +55,7 @@ REQUIRED_SELECTOR_KEYS = (
     "btn_rebuy",
     "rebuy_confirm",
     "hero_stack",
+    "opponent_seats",
 )
 
 # Minimal built-in copy used only if bot/selectors.json is missing or corrupt.
@@ -75,6 +76,7 @@ _BUILTIN_SELECTORS: dict[str, Any] = {
     "btn_rebuy": "button:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), div[tabindex='0']:has(:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\")), [role='button']:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), [data-testid='btn-rebuy'], button.btn-rebuy, button[data-action='rebuy']",
     "rebuy_confirm": "button:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\")), [role='button']:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), [data-testid='rebuy-confirm'], [data-testid='btn-rebuy-confirm'], button.rebuy-confirm, button[data-action='rebuy-confirm']",
     "hero_stack": "[data-testid='hero-stack'], [data-testid='hero-stack-amount'], [data-testid='hero-seat-block'] [data-testid='seat-stack'], .hero-stack, .hero .stack, [data-stack='hero']",
+    "opponent_seats": "[data-testid='opponent-seat'], [data-testid='seat-block']:not([data-testid='hero-seat-block']), .seat.villain, .opponent-seat, [data-seat]:not([data-seat='hero'])",
     "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
     "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",
     "card_attributes": ["data-card", "data-value", "data-cards", "data-rank", "data-suit", "aria-label", "alt", "title", "src"],
@@ -96,6 +98,7 @@ _EXTRACT_JS = r"""
     rebuy: {found: false, visible: false, enabled: false, text: ""},
     rebuy_confirm: {found: false, visible: false, enabled: false, text: ""},
     rebuy_prompt_visible: false, rebuy_available: false,
+    opponents: [],
     visible_buttons: []
   };
   const safeAll = (selector) => {
@@ -242,6 +245,170 @@ _EXTRACT_JS = r"""
     return hits;
   };
 
+  // -- non-hero seats (name, action status, revealed SVG face cards) --------
+  const withinAll = (root, selector) => {
+    if (!root || !selector) return [];
+    try { return Array.from(root.querySelectorAll(selector)); } catch (e) { return []; }
+  };
+  const firstVisibleText = (root, selector) => {
+    for (const el of withinAll(root, selector)) {
+      if (!isVisible(el)) continue;
+      const t = textOf(el);
+      if (t) return t;
+    }
+    return "";
+  };
+  const leafNodes = (root) => {
+    const nodes = [];
+    if (!root) return nodes;
+    try {
+      const all = root.querySelectorAll("*");
+      for (const n of all) {
+        if (n.children && n.children.length > 0) continue;
+        if (!isVisible(n)) continue;
+        const t = textOf(n);
+        if (t) nodes.push({el: n, text: t});
+        if (nodes.length >= 60) break;
+      }
+      if (!all.length && root.children && root.children.length === 0 && isVisible(root)) {
+        const t = textOf(root);
+        if (t) nodes.push({el: root, text: t});
+      }
+    } catch (e) {}
+    return nodes;
+  };
+  const normalizeStatusLabel = (raw) => {
+    if (raw === null || raw === undefined) return "";
+    let s = String(raw).trim().toUpperCase().replace(/\s+/g, " ");
+    if (!s) return "";
+    const compact = s.replace(/[ _]/g, "-");
+    if (compact === "ALL-IN" || compact === "ALLIN") return "ALL-IN";
+    const aliases = {
+      FOLD: "FOLD", FOLDS: "FOLD", FOLDED: "FOLD",
+      CHECK: "CHECK", CHECKS: "CHECK", CHECKED: "CHECK",
+      CALL: "CALL", CALLS: "CALL", CALLED: "CALL",
+      BET: "BET", BETS: "BET", RAISE: "RAISE", RAISES: "RAISE"
+    };
+    if (aliases[s]) return aliases[s];
+    const m = s.match(/^(FOLD|CHECK|CALL|BET|RAISE|ALL[\s_-]?IN)(?:$|[^A-Z])/);
+    if (!m) return "";
+    const token = m[1].replace(/[\s_]+/g, "-");
+    if (token === "ALLIN" || token === "ALL-IN") return "ALL-IN";
+    return aliases[token] || "";
+  };
+  const statusSelector = "[data-testid='seat-status'], [data-testid='player-status'], .seat-status, .player-status, .status, [data-status]";
+  const nameSelector = "[data-testid='seat-name'], [data-testid='player-name'], .seat-name, .player-name, [data-player-name], [data-seat-name]";
+  const stackLikeRe = /^[-+$€£]?\s*[\d,.]+\s*(?:bb|chips)?$/i;
+  const readOpponentSeat = (root, source) => {
+    if (!root || !isVisible(root)) return null;
+    const leaves = leafNodes(root);
+    let seatName = "";
+    const explicitName = firstVisibleText(root, nameSelector);
+    if (explicitName) seatName = explicitName;
+    if (!seatName) {
+      for (const leaf of leaves) {
+        const t = leaf.text;
+        if (!t || t.length < 2 || t.length > 40) continue;
+        if (normalizeStatusLabel(t)) continue;
+        if (stackLikeRe.test(t)) continue;
+        if (/^(action|hero|you|dealer|button|waiting|thinking|winner|all[\s_-]?in)$/i.test(t)) continue;
+        if (/^[\d,.\s$€£+-]+$/.test(t)) continue;
+        if (!/[a-z]/i.test(t)) continue;
+        seatName = t;
+        break;
+      }
+    }
+    let status = normalizeStatusLabel(root.getAttribute && root.getAttribute("data-status"));
+    if (!status) {
+      for (const el of withinAll(root, statusSelector)) {
+        if (!isVisible(el)) continue;
+        const candidate = normalizeStatusLabel(el.getAttribute("data-status") || textOf(el));
+        if (candidate) { status = candidate; break; }
+      }
+    }
+    if (!status) {
+      for (const leaf of leaves) {
+        const candidate = normalizeStatusLabel(leaf.text);
+        if (candidate) { status = candidate; break; }
+      }
+    }
+    // Revealed face-up cards are unlabelled SVG data URIs; card backs are PNGs
+    // and are intentionally ignored.  `.card`/data-card is a generic fallback
+    // for fixtures/tests that render card divs instead of SVG images.
+    const cardInfosOut = [];
+    const seenCards = new Set();
+    for (const img of withinAll(root, "img[src^='data:image/svg+xml']")) {
+      if (!isVisible(img) || seenCards.has(img)) continue;
+      seenCards.add(img);
+      cardInfosOut.push(collectInfo(img));
+      if (cardInfosOut.length >= 4) break;
+    }
+    if (!cardInfosOut.length) {
+      for (const el of withinAll(root, ".card, [data-card]")) {
+        if (!isVisible(el) || seenCards.has(el)) continue;
+        seenCards.add(el);
+        cardInfosOut.push(collectInfo(el));
+        if (cardInfosOut.length >= 4) break;
+      }
+    }
+    if (!seatName && !status && !cardInfosOut.length) return null;
+    return {
+      seat_name: seatName.slice(0, 60),
+      status: status,
+      card_infos: cardInfosOut,
+      visible: true,
+      source: source
+    };
+  };
+  const collectOpponents = (selector) => {
+    const seats = [];
+    const seenRoots = [];
+    const addSeat = (root, source) => {
+      if (!root) return false;
+      if (root.closest && root.closest("[data-testid='hero-seat-block']")) return false;
+      if (root.getAttribute && root.getAttribute("data-testid") === "hero-seat-block") return false;
+      for (const prev of seenRoots) {
+        if (prev === root || prev.contains(root) || root.contains(prev)) return false;
+      }
+      const rec = readOpponentSeat(root, source);
+      if (!rec || !rec.seat_name) return false;
+      if (String(rec.seat_name).trim().toLowerCase() === "hero") return false;
+      seenRoots.push(root);
+      seats.push(rec);
+      return true;
+    };
+
+    // 1. Configured/known selectors (mock table, future Gambit test ids).
+    for (const root of safeAll(selector)) {
+      if (!isVisible(root)) continue;
+      addSeat(root, "selector");
+    }
+
+    // 2. Heuristic for Gambit's live DOM: every non-hero seat exposes a
+    // data-testid="seat-stack" leaf without a dedicated seat wrapper attr.
+    for (const stackEl of safeAll("[data-testid='seat-stack']")) {
+      if (!isVisible(stackEl)) continue;
+      if (stackEl.closest && stackEl.closest("[data-testid='hero-seat-block']")) continue;
+      let root = stackEl.parentElement;
+      let chosen = null;
+      for (let depth = 0; root && root !== document.body && depth < 6; depth++, root = root.parentElement) {
+        if (root.closest && root.closest("[data-testid='hero-seat-block']")) break;
+        let stackCount = 0;
+        try { stackCount = root.querySelectorAll("[data-testid='seat-stack']").length; } catch (e) { stackCount = 0; }
+        if (stackCount > 1) break;
+        const rec = readOpponentSeat(root, "heuristic");
+        if (rec && rec.seat_name) {
+          chosen = root;
+          if (rec.status) break;
+        } else if (chosen) {
+          break;
+        }
+      }
+      if (chosen) addSeat(chosen, "heuristic");
+    }
+    return seats;
+  };
+
   try {
     out.hero_card_infos = cardInfos(sel.hero_cards);
     out.board_card_infos = cardInfos(sel.board_cards);
@@ -335,6 +502,9 @@ _EXTRACT_JS = r"""
     const turnActive = !!(out.turn_indicator && out.turn_indicator.found && out.turn_indicator.visible && out.turn_indicator.active);
     out.rebuy_prompt_visible = promptVisible;
     out.rebuy_available = !!((promptVisible || stackZero) && !turnActive);
+
+    // -- non-hero seats + revealed face-up cards ---------------------------
+    out.opponents = collectOpponents(sel.opponent_seats);
 
     const actionSelectors = {fold: sel.btn_fold, check: sel.btn_check, call: sel.btn_call, raise: sel.btn_raise};
     for (const key of Object.keys(actionSelectors)) {

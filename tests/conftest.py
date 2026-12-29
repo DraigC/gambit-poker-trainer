@@ -163,11 +163,13 @@ def mock_server() -> Iterable[MockGambitServer]:
 
 def bot_env(profile_dir: Path, **extra: str) -> dict[str, str]:
     """Environment for a headless, uncoloured, isolated-profile bot run."""
+    profiles_path = profile_dir.parent / (profile_dir.name + "_bot_profiles.json")
     env = os.environ.copy()
     env.update(
         {
             "GAMBIT_BOT_HEADLESS": "1",
             "GAMBIT_BOT_PROFILE_DIR": str(profile_dir),
+            "GAMBIT_BOT_PROFILES_PATH": str(profiles_path),
             "GAMBIT_BOT_COLOR": "0",
             "NO_COLOR": "1",
             "PYTHONUNBUFFERED": "1",

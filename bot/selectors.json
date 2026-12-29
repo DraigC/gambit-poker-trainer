@@ -13,6 +13,7 @@
   "btn_rebuy": "button:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), div[tabindex='0']:has(:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\")), [role='button']:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), [data-testid='btn-rebuy'], button.btn-rebuy, button[data-action='rebuy']",
   "rebuy_confirm": "button:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\")), [role='button']:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), [data-testid='rebuy-confirm'], [data-testid='btn-rebuy-confirm'], button.rebuy-confirm, button[data-action='rebuy-confirm']",
   "hero_stack": "[data-testid='hero-stack'], [data-testid='hero-stack-amount'], [data-testid='hero-seat-block'] [data-testid='seat-stack'], .hero-stack, .hero .stack, [data-stack='hero']",
+  "opponent_seats": "[data-testid='opponent-seat'], [data-testid='seat-block']:not([data-testid='hero-seat-block']), .seat.villain, .opponent-seat, [data-seat]:not([data-seat='hero'])",
 
   "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
   "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",

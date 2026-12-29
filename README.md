@@ -26,12 +26,14 @@ Environment overrides: `PORT` (default `5000`), `HOST` (default `0.0.0.0`).
 app.py                  Flask API server, validation, atomic hand-log storage, static router
 engine/equity.py        Thread-safe treys Monte Carlo equity + pot-odds + verdict logic
 engine/exploits.py      Deterministic 80-cell exploit matrix (5 bots x 4 streets x 4 tiers)
+engine/profiler.py      Persistent opponent profiler + learned-archetype classifier
 storage/hands.json      Persistent local hand log (auto-created as [] when missing)
+storage/bot_profiles.json  Learned per-bot profiles (auto-created; gitignored)
 templates/index.html    Single-page dark-mode frontend (vanilla HTML/CSS/JS)
 run.sh                  Executable launcher (activates venv, execs python app.py)
 run_bot.sh              Executable auto-player launcher (activates venv, execs bot.autoplayer)
 bot/                    Playwright auto-player (browser, parser, decision bridge, polling loop)
-tests/                  pytest suite (parser, decision, autoplayer) + real-browser Playwright E2E
+tests/                  pytest suite (parser, decision, profiler, autoplayer) + real-browser Playwright E2E
 ```
 
 ## Auto-Player (Playwright)
@@ -99,12 +101,28 @@ cd /home/draig/opencode-lab/poker-trainer
   `--live` waits a random 1.5–3.0 s, re-checks the prompt, clicks Rebuy (plus
   `rebuy_confirm` if a confirmation modal appears), logs the incremented
   counter, and enforces a 10 s cooldown before another rebuy.
+- **Opponent profiling / auto-archetype:** every poll reads non-hero seats
+  (`seat_name`, action status `FOLD`/`CHECK`/`CALL`/`BET`/`RAISE`/`ALL-IN`, and
+  any visible face-up cards decoded from Gambit SVG faces; card backs and hidden
+  hands simply yield no revealed cards). Profiles are keyed by normalised seat
+  name, persisted atomically to `storage/bot_profiles.json`, and track
+  `hands_seen`, `vpip_hands`, `pfr_hands`, `bets_raises`, `calls`,
+  `folds_to_bet`, `revealed_bluffs`, `revealed_traps`, and
+  `revealed_hands_count`. Once a bot reaches 10 observed hands, `classify_bot`
+  learns its archetype: high trap rate → `trapper`; VPIP ≥45% + AF <1.2 + low
+  bluffs → `calling_station`; VPIP ≥40% + AF ≥2.0 (or high revealed bluffs) →
+  `lag`; VPIP <22% + AF <1.5 → `nit`; otherwise `tag`. On each turn the active
+  (non-`FOLD`) most-observed opponent's learned archetype is passed to
+  `bot/decision.py` instead of the static `--bot-type`; below 10 hands it falls
+  back to `--bot-type`. The HUD shows the learned profile, e.g.
+  `vs BotName (learned: LAG, 24h | VPIP 54% AF 2.8 Bluff 38%)`.
 - Flags: `--bot-type nit|calling_station|tag|lag|trapper` (default
   `calling_station`), `--opponents N` (default `1`), `--poll-ms MS` (default
   `800`, minimum `50`), `--url`, `--browser-path PATH` (override auto-detected
   Brave), `--auto-rebuy` (default) / `--no-auto-rebuy`, `--max-rebuys N`
-  (default `10`; `0` = unlimited), plus extras `--once`, `--seed N`,
-  `--profile-dir DIR`, `--headless`, `--json`.
+  (default `10`; `0` = unlimited), `--auto-profile` (default) /
+  `--no-auto-profile` (force static `--bot-type`), `--profiles-path PATH`,
+  plus extras `--once`, `--seed N`, `--profile-dir DIR`, `--headless`, `--json`.
 
 ### Decision rules
 
@@ -127,17 +145,18 @@ Built on `engine.equity.monte_carlo_equity(..., iterations=2500)` +
 
 | File | Role |
 | --- | --- |
-| `bot/selectors.json` | Configurable selectors (`turn_indicator`, `hero_cards`, `board_cards`, `pot_amount`, `to_call_amount`, `btn_fold/check/call/raise`, `raise_input`, `raise_confirm`, `btn_rebuy`, `rebuy_confirm`, `hero_stack`): Gambit Play Bots `data-testid`/`aria-label`/Pressable action labels first, generic mock-matching fallbacks after. Button selectors use Playwright `:has(:text-matches(...))` for dynamic `Bet:`/`Raise:`/`Call:`/`All-In:` labels and case-insensitive rebuy text matching |
-| `bot/browser.py` | Persistent headed Brave context (`./brave_profile`, auto-detected Brave or `--browser-path`), URL normalisation, in-page snapshot extraction (SVG face `src`s, role=img `aria-label` pot, hero-seat `ACTION` pill, exact action-label filtering, hero stack / `rebuy_available`), looping `--inspect` capture |
-| `bot/parser.py` | Pure DOM → `GameState` parser: Gambit unlabelled SVG face cards decoded via a 52-entry SHA-1 table (`parse_svg_card`), cards from text/alt/aria-label/data-card/CSS classes (`A♠`, `Ah`, `ace_of_spades`, `10d`), odometer-pot protection, `Call: N` to-call derivation, currency/BB-stripped numbers, turn detection, available buttons, duplicate/street validation, `turn_fingerprint` |
+| `bot/selectors.json` | Configurable selectors (`turn_indicator`, `hero_cards`, `board_cards`, `pot_amount`, `to_call_amount`, `btn_fold/check/call/raise`, `raise_input`, `raise_confirm`, `btn_rebuy`, `rebuy_confirm`, `hero_stack`, `opponent_seats`): Gambit Play Bots `data-testid`/`aria-label`/Pressable action labels first, generic mock-matching fallbacks after. Button selectors use Playwright `:has(:text-matches(...))` for dynamic `Bet:`/`Raise:`/`Call:`/`All-In:` labels and case-insensitive rebuy text matching |
+| `bot/browser.py` | Persistent headed Brave context (`./brave_profile`, auto-detected Brave or `--browser-path`), URL normalisation, in-page snapshot extraction (SVG face `src`s, role=img `aria-label` pot, hero-seat `ACTION` pill, exact action-label filtering, hero stack / `rebuy_available`, non-hero seat names/statuses/revealed SVG cards via selector + Gambit `seat-stack` heuristic), looping `--inspect` capture |
+| `bot/parser.py` | Pure DOM → `GameState` parser: Gambit unlabelled SVG face cards decoded via a 52-entry SHA-1 table (`parse_svg_card`), cards from text/alt/aria-label/data-card/CSS classes (`A♠`, `Ah`, `ace_of_spades`, `10d`), opponent seats (`parse_opponents`) with status normalisation and revealed-card decoding, odometer-pot protection, `Call: N` to-call derivation, currency/BB-stripped numbers, turn detection, available buttons, duplicate/street validation, `turn_fingerprint` |
 | `bot/decision.py` | Bridges parsed state to `engine/` and maps verdict + exploit cell to a safe, button-validated action |
-| `bot/autoplayer.py` | CLI, HUD printer, `TurnGuard`, `HumanPointer`, bounded raise flow (fill sizing → Raise → optional confirm), auto-rebuy loop with `--no-auto-rebuy`/`--max-rebuys`/10 s cooldown, per-cycle exception isolation, clean SIGINT/SIGTERM shutdown |
-| `tests/mock_gambit.html` | Self-contained interactive mock table with scenarios (including bust/rebuy modal + sticky/confirm variants), `window.__mock`, `window.__lastAction`, action telemetry |
-| `tests/` | `test_parser.py`, `test_decision.py`, `test_autoplayer.py`, `test_e2e_playwright.py`, captured Gambit face fixture (`tests/fixtures/gambit_face_cards.json`) + local HTTP harness (`conftest.py`) |
+| `engine/profiler.py` | Atomic persistent `BotProfiler` (`storage/bot_profiles.json`), incremental per-hand action/revealed-card observation (bluff/trap detection via treys), threshold classifier (`classify_bot`), HUD stat formatter |
+| `bot/autoplayer.py` | CLI, HUD printer (including learned-profile tag), `TurnGuard`, `HumanPointer`, bounded raise flow (fill sizing → Raise → optional confirm), auto-rebuy loop with `--no-auto-rebuy`/`--max-rebuys`/10 s cooldown, opponent observation + active-opponent archetype selection (`--auto-profile` default / `--no-auto-profile`), per-cycle exception isolation, clean SIGINT/SIGTERM shutdown |
+| `tests/mock_gambit.html` | Self-contained interactive mock table with scenarios (including bust/rebuy modal + sticky/confirm variants, dynamic opponent seats/status/revealed cards), `window.__mock`, `window.__lastAction`, action telemetry |
+| `tests/` | `test_parser.py`, `test_decision.py`, `test_profiler.py`, `test_autoplayer.py`, `test_e2e_playwright.py`, captured Gambit face fixture (`tests/fixtures/gambit_face_cards.json`) + local HTTP harness (`conftest.py`) |
 
 Environment overrides for automation/tests: `GAMBIT_BOT_HEADLESS=1`,
 `GAMBIT_BOT_BROWSER_PATH=<path>`, `GAMBIT_BOT_PROFILE_DIR=<dir>`,
-`GAMBIT_BOT_COLOR=0/1`, `NO_COLOR=1`.
+`GAMBIT_BOT_PROFILES_PATH=<file>`, `GAMBIT_BOT_COLOR=0/1`, `NO_COLOR=1`.
 
 ### Tests
 
@@ -146,12 +165,16 @@ cd /home/draig/opencode-lab/poker-trainer
 ./venv/bin/python -m pytest -q
 ```
 
-The suite covers parser card/number/state edge cases, decision mapping across
-all 80 playbook cells, never-fold-free behavior, button fallbacks, and real
-headless Brave E2E runs against `tests/mock_gambit.html` (dry-run does not
-click, live waits ≥1.2 s, clicks the exact button/amount, never double-clicks
-a sticky turn, advances flop→turn→river→fold, handles two-step raise confirm,
-`--inspect` captures repeatedly until `q`/Ctrl+C, and exits cleanly on SIGINT).
+The suite covers parser card/number/state edge cases (including non-hero seats
+with revealed SVG faces), decision mapping across all 80 playbook cells,
+never-fold-free behavior, button fallbacks, profiler counter/atomic-persistence
+/classification tests (all five archetypes + bluff/trap detection + min-hands
+fallback), auto-profile HUD/active-opponent behavior, and real headless Brave
+E2E runs against `tests/mock_gambit.html` (dry-run does not click, live waits
+≥1.2 s, clicks the exact button/amount, never double-clicks a sticky turn,
+advances flop→turn→river→fold, handles two-step raise confirm, uses a learned
+profile to override static `--bot-type`, `--inspect` captures repeatedly until
+`q`/Ctrl+C, and exits cleanly on SIGINT).
 
 ## Keyboard shortcuts
 
@@ -234,4 +257,5 @@ Sizings are one of `None`, `Small`, `Medium`, `Large`, `Overbet`.
 
 - Monte Carlo uses a private RNG and private deck copy per request; treys' evaluator is read-only after import-time construction and its lazy deck cache is pre-warmed at import.
 - A corrupt `storage/hands.json` is backed up as `storage/hands.corrupt-<UTC>.json` and re-initialised as `[]` rather than crashing the app.
+- Learned bot profiles live in `storage/bot_profiles.json` (gitignored, written atomically via temp file + `fsync` + `os.replace`). A corrupt profile file is treated as empty rather than crashing the auto-player; override the path with `--profiles-path` or `GAMBIT_BOT_PROFILES_PATH`.
 - If port 5000 is busy, start with `PORT=5001 ./run.sh`.

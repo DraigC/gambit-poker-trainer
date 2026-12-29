@@ -25,7 +25,9 @@ from bot.autoplayer import (
     main,
 )
 from bot.decision import decide
-from bot.parser import GameState, street_for_board, turn_fingerprint
+from bot.parser import GameState, OpponentSeat, street_for_board, turn_fingerprint
+from engine.exploits import EXPLOIT_MATRIX
+from engine.profiler import BotProfiler
 
 SELECTORS = {
     "btn_fold": "#fold",
@@ -440,14 +442,22 @@ def test_cli_defaults_and_mutually_exclusive_modes() -> None:
     assert ap.parse_args(["--max-rebuys", "0"]).max_rebuys == 0
     assert ap.parse_args(["--max-rebuys", "3"]).max_rebuys == 3
     assert REBUY_DELAY_RANGE == (1.5, 3.0) and REBUY_COOLDOWN_S == 10.0
+    # Auto-profile is on by default; --no-auto-profile forces static --bot-type.
+    assert defaults.auto_profile is True and defaults.profiles_path is None
+    assert ap.parse_args(["--no-auto-profile"]).auto_profile is False
+    assert ap.parse_args(["--auto-profile"]).auto_profile is True
+    assert ap.parse_args(["--profiles-path", "/tmp/p.json"]).profiles_path == "/tmp/p.json"
     help_text = ap.format_help()
-    for flag in ("--auto-rebuy", "--no-auto-rebuy", "--max-rebuys"):
+    for flag in ("--auto-rebuy", "--no-auto-rebuy", "--max-rebuys",
+                 "--auto-profile", "--no-auto-profile", "--profiles-path"):
         assert flag in help_text
 
     with pytest.raises(SystemExit):
         ap.parse_args(["--dry-run", "--live"])
     with pytest.raises(SystemExit):
         ap.parse_args(["--auto-rebuy", "--no-auto-rebuy"])
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--auto-profile", "--no-auto-profile"])
     with pytest.raises(SystemExit):
         ap.parse_args(["--bot-type", "maniac"])
     with pytest.raises(SystemExit):
@@ -567,3 +577,161 @@ def test_autoplayer_rebuy_no_auto_rebuy_disables_clicks(monkeypatch) -> None:
     assert result["status"] == "rebuy_disabled"
     assert player.rebuy_count == 0 and page.mouse.clicks == []
     assert "auto-rebuy disabled (--no-auto-rebuy)" in stream.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Opponent profiling + auto-profile integration
+# ---------------------------------------------------------------------------
+
+def _player_snapshot(opponents, *, hero=("Ah", "Kd"), board=("Qs", "Jh", "2c"),
+                     pot=100, to_call=50, buttons=("fold", "call", "raise"),
+                     turn=True, street_text="Your turn to act") -> dict:
+    button_map = {
+        a: {"found": a in buttons, "visible": a in buttons, "enabled": a in buttons, "text": a.title()}
+        for a in ("fold", "check", "call", "raise")
+    }
+    return {
+        "hero_card_infos": [{"attrs": {"data-card": card}} for card in hero],
+        "board_card_infos": [{"attrs": {"data-card": card}} for card in board],
+        "pot_text": f"Pot: {pot} BB",
+        "to_call_text": f"To call: {to_call} BB",
+        "turn_indicator": {"found": True, "visible": True, "active": turn, "text": street_text},
+        "buttons": button_map,
+        "visible_buttons": [],
+        "opponents": [
+            {
+                "seat_name": name,
+                "status": status,
+                "card_infos": [{"attrs": {"data-card": card}} for card in cards],
+            }
+            for name, status, cards in opponents
+        ],
+    }
+
+
+def _seed_profile(profiler: BotProfiler, seat: str, hands: int, **hand_kwargs) -> None:
+    for _ in range(hands):
+        profiler.record_hand(seat, save=False, **hand_kwargs)
+    profiler.save()
+
+
+def _profile_player(args_list: list[str], stream: io.StringIO, profiler: BotProfiler,
+                    monkeypatch, snapshot: dict) -> AutoPlayer:
+    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", lambda page, sel: snapshot)
+    args = build_parser().parse_args(args_list + ["--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    player.page = FakePage()
+    player.pointer = HumanPointer(player.page, random.Random(1))
+    return player
+
+
+def test_hud_prints_learned_opponent_profile_line() -> None:
+    stream = io.StringIO()
+    printer = HudPrinter(color=False, stream=stream)
+    state = _flop_state()
+    dec = decide(state, bot_type="lag", iterations=2500, rng=random.Random(7))
+    profile = {
+        "hands_seen": 24, "vpip_hands": 13, "pfr_hands": 4,
+        "bets_raises": 28, "calls": 10, "folds_to_bet": 2,
+        "revealed_hands_count": 8, "revealed_bluffs": 3, "revealed_traps": 0,
+    }
+    printer.hud(state, dec, live=False, profile_info={
+        "seat_name": "BotName", "profile": profile, "bot_type": "lag",
+    })
+    line = stream.getvalue().splitlines()[1].strip()
+    assert line.startswith("vs BotName (learned: LAG, 24h | VPIP 54% AF 2.8 Bluff 38%) · Strong · 55–74% | EV ")
+    assert line.endswith("+EV Call")
+
+
+def test_autoplayer_observes_opponents_and_uses_learned_archetype(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    # 9 prior hands + the current observed hand reach the 10-hand threshold.
+    _seed_profile(profiler, "Wendy", 9, vpip=True, aggressive=True, bets_raises=3, calls=1)
+    stream = io.StringIO()
+    snap = _player_snapshot([("Wendy", "BET", [])])
+    player = _profile_player(
+        ["--dry-run", "--bot-type", "calling_station", "--profiles-path", str(path)],
+        stream, profiler, monkeypatch, snap,
+    )
+    result = player._cycle()
+    assert result["status"] == "decided"
+    decision = result["decision"]
+    assert decision["bot_type"] == "lag"
+    assert decision["exploit"] == EXPLOIT_MATRIX["lag"]["Flop"]["strong"]
+    out = stream.getvalue()
+    assert "vs Wendy (learned: LAG, 10h | VPIP 90% AF 3.1 Bluff 0%)" in out
+    assert "vs Calling Station · Strong" not in out
+    # Profile persisted after observation (current hand counters included).
+    reloaded = BotProfiler(path)
+    stats = reloaded.get("Wendy")
+    assert stats["hands_seen"] == 10
+    assert stats["bets_raises"] == 28 and stats["calls"] == 9
+
+
+def test_autoplayer_profile_target_ignores_folded_seats(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    _seed_profile(profiler, "FoldedNit", 20, vpip=False, aggressive=False, bets_raises=1, calls=10)
+    _seed_profile(profiler, "ActiveLAG", 10, vpip=True, aggressive=True, bets_raises=15, calls=3)
+    stream = io.StringIO()
+    snap = _player_snapshot([
+        ("FoldedNit", "FOLD", []),
+        ("ActiveLAG", "CALL", []),
+    ])
+    player = _profile_player(["--dry-run", "--bot-type", "nit"], stream, profiler, monkeypatch, snap)
+    result = player._cycle()
+    assert result["decision"]["bot_type"] == "lag"
+    out = stream.getvalue()
+    assert "vs ActiveLAG (learned: LAG," in out
+    assert "FoldedNit" not in out
+
+
+def test_autoplayer_no_auto_profile_forces_static_bot_type(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    _seed_profile(profiler, "Wendy", 10, vpip=True, aggressive=True, bets_raises=10, calls=5)
+    stream = io.StringIO()
+    snap = _player_snapshot([("Wendy", "BET", [])])
+    player = _profile_player(
+        ["--dry-run", "--no-auto-profile", "--bot-type", "nit"],
+        stream, profiler, monkeypatch, snap,
+    )
+    result = player._cycle()
+    assert result["decision"]["bot_type"] == "nit"
+    out = stream.getvalue()
+    assert "learned:" not in out and "vs Nit" in out
+    # No observations were recorded while auto-profiling was disabled.
+    assert BotProfiler(path).get("Wendy")["hands_seen"] == 10
+
+
+def test_autoplayer_hand_id_is_stable_across_streets_and_rolls_over(tmp_path) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    args = build_parser().parse_args(["--profiles-path", str(path)])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=io.StringIO()),
+        rng=random.Random(1), profiler=profiler,
+    )
+
+    def state(board, street, status):
+        return GameState(
+            hero_cards=["Ah", "Kd"], board_cards=list(board), pot=100.0, to_call=0.0,
+            available_buttons=["check"], turn_indicator_active=True, is_hero_turn=True,
+            street=street, fingerprint="x",
+            opponents=[OpponentSeat(seat_name="Wendy", status=status)],
+        )
+
+    player._observe_opponents(state(["Qs", "Jh", "2c"], "Flop", "CALL"))
+    assert profiler.get("Wendy")["hands_seen"] == 1
+    player._observe_opponents(state(["Qs", "Jh", "2c", "9d"], "Turn", "CALL"))
+    # Same hand id across flop->turn: hands_seen stays 1, but a new street action counts.
+    p = profiler.get("Wendy")
+    assert p["hands_seen"] == 1 and p["calls"] == 2
+    player._observe_opponents(state([], "Preflop", "RAISE"))
+    p = profiler.get("Wendy")
+    assert p["hands_seen"] == 2 and p["bets_raises"] == 1 and p["pfr_hands"] == 1
+    assert player._hand_seq == 2

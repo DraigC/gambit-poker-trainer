@@ -14,7 +14,9 @@ from bot.parser import (
     parse_card,
     parse_cards,
     parse_game_state,
+    normalize_opponent_status,
     parse_number,
+    parse_opponents,
     parse_pot,
     parse_svg_card,
     parse_to_call,
@@ -472,3 +474,69 @@ def test_turn_fingerprint_is_stable_and_sensitive() -> None:
     # state.fingerprint is wired to the parsed values
     state = parse_game_state(_snapshot())
     assert state.fingerprint == base
+
+
+# ---------------------------------------------------------------------------
+# Non-hero seats + revealed SVG face cards
+# ---------------------------------------------------------------------------
+
+def _face_info(code: str) -> dict:
+    return {"text": "", "attrs": {"src": GAMBIT_FACES[code], "alt": ""}, "classes": []}
+
+
+def test_normalize_opponent_status_aliases_and_noise() -> None:
+    assert normalize_opponent_status("fold") == "FOLD"
+    assert normalize_opponent_status(" Called ") == "CALL"
+    assert normalize_opponent_status("RAISES") == "RAISE"
+    assert normalize_opponent_status("all in") == "ALL-IN"
+    assert normalize_opponent_status("ALL_IN") == "ALL-IN"
+    assert normalize_opponent_status("Bet: 50") == "BET"
+    assert normalize_opponent_status("FOLD Wendy 200") == "FOLD"
+    assert normalize_opponent_status("") == ""
+    assert normalize_opponent_status(None) == ""
+    assert normalize_opponent_status("thinking") == ""
+
+
+def test_parse_opponents_with_revealed_svg_cards_and_card_backs() -> None:
+    card_back = "/assets/assets/poker/cards/card-back.53f2dffb3f07c154847390d1e134e71a.png"
+    snap = _gambit_snapshot(
+        opponents=[
+            {
+                "seat_name": "Wendy",
+                "status": "RAISE",
+                "card_infos": [_face_info("Qh"), _face_info("8d")],
+            },
+            {
+                "seat_name": "Bobby",
+                "status": "CALL",
+                # Unlabelled SVG + card-back PNG -> only the face card counts.
+                "card_infos": [
+                    {"text": "", "attrs": {"src": card_back, "alt": ""}, "classes": []},
+                    _face_info("6d"),
+                    {"text": "", "attrs": {"src": card_back, "alt": ""}, "classes": []},
+                ],
+            },
+            {
+                "seat_name": "FaceDown",
+                "status": "FOLD",
+                "card_infos": [{"text": "", "attrs": {"src": card_back}, "classes": []}],
+            },
+            {"seat_name": "Hero", "status": "BET", "card_infos": [_face_info("5s")]},
+            {"seat_name": "  ", "status": "CALL"},
+            {"seat_name": "Ignored", "is_hero": True, "status": "CALL"},
+            "malformed",
+        ]
+    )
+    state = parse_game_state(snap)
+    assert [(o.seat_name, o.status, o.revealed_cards) for o in state.opponents] == [
+        ("Wendy", "RAISE", ["Qh", "8d"]),
+        ("Bobby", "CALL", ["6d"]),
+        ("FaceDown", "FOLD", []),
+    ]
+    assert state.as_dict() == parse_game_state(_gambit_snapshot()).as_dict()
+    assert "opponents" not in state.as_dict()
+
+
+def test_parse_opponents_never_raises_on_malformed_snapshots() -> None:
+    for junk in (None, "x", 42, [], {}, {"opponents": "nope"}, {"opponents": [None, 1, []]}):
+        assert parse_opponents(junk) == []
