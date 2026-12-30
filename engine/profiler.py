@@ -357,6 +357,89 @@ def format_learned_stats(profile: Mapping[str, Any] | None) -> str:
     )
 
 
+def learning_metrics(
+    profile: Mapping[str, Any] | None,
+    min_hands: int = DEFAULT_MIN_HANDS,
+) -> dict[str, Any]:
+    """Return the live opponent-learning confidence meter metrics.
+
+    Confidence blends hands observed (up to 70%, saturating at 50 hands) with
+    showdown reveals (up to 30%, saturating at 15 reveals).  Tiers are:
+    ``Cold`` (below ``min_hands`` or <20%), ``Warming`` (20-49%), ``Solid``
+    (50-79%) and ``Locked`` (>=80%).  ``bar`` is a 10-slot Unicode meter.
+    """
+    p = _coerce_profile(profile)
+    hands = p["hands_seen"]
+    reveals = p["revealed_hands_count"]
+    hands_component = 70.0 * min(hands, 50) / 50.0
+    reveal_component = 30.0 * min(reveals, 15) / 15.0
+    confidence = int(round(hands_component + reveal_component))
+    confidence = max(0, min(100, confidence))
+    try:
+        threshold = max(0, int(min_hands))
+    except (TypeError, ValueError):
+        threshold = DEFAULT_MIN_HANDS
+    if hands < threshold or confidence < 20:
+        tier = "Cold"
+    elif confidence < 50:
+        tier = "Warming"
+    elif confidence < 80:
+        tier = "Solid"
+    else:
+        tier = "Locked"
+    filled = max(0, min(10, (confidence + 5) // 10))
+    bar = "\u2588" * filled + "\u2591" * (10 - filled)
+    return {"confidence_pct": confidence, "tier": tier, "bar": bar}
+
+
+def format_learning_meter(
+    profile: Mapping[str, Any] | None,
+    min_hands: int = DEFAULT_MIN_HANDS,
+) -> str:
+    """Render ``████████░░ 82% Locked`` for the HUD / session table."""
+    m = learning_metrics(profile, min_hands=min_hands)
+    return f"{m['bar']} {m['confidence_pct']}% {m['tier']}"
+
+
+def format_learning_stats(profile: Mapping[str, Any] | None) -> str:
+    """Render ``102h, 18 rev | VPIP 17% AF 2.6 Bluff 0%`` for the HUD."""
+    s = profile_summary(profile)
+    return (
+        f"{s['hands_seen']}h, {s['revealed_hands_count']} rev | "
+        f"VPIP {s['vpip_pct']:.0f}% AF {s['af']:.1f} Bluff {s['bluff_pct']:.0f}%"
+    )
+
+
+def format_session_learning_table(
+    profiles: Mapping[str, Mapping[str, Any]],
+    min_hands: int = DEFAULT_MIN_HANDS,
+) -> str:
+    """Render the compact Session Learning Table for observed bots."""
+    from engine.exploits import ARCHETYPES
+
+    header = (
+        f"{'Name':<14} {'Meter':<20} {'Tier':<8} {'Archetype':<16} "
+        f"{'Hands':>5} {'Rev':>4} {'VPIP/AF/Bluff':>14}"
+    )
+    rows = [header, "-" * len(header)]
+    for name in sorted(
+        profiles,
+        key=lambda n: (-int(profiles[n].get("hands_seen", 0)), normalize_seat_name(n)),
+    ):
+        profile = profiles[name]
+        s = profile_summary(profile)
+        m = learning_metrics(profile, min_hands=min_hands)
+        archetype = classify_bot(profile, DEFAULT_FALLBACK_BOT_TYPE, min_hands=min_hands)
+        label = ARCHETYPES.get(archetype, {}).get("label", archetype)
+        meter = f"{m['bar']} {m['confidence_pct']}%"
+        stats = f"{s['vpip_pct']:.0f}%/{s['af']:.1f}/{s['bluff_pct']:.0f}%"
+        rows.append(
+            f"{name[:14]:<14} {meter:<20} {m['tier']:<8} {label[:16]:<16} "
+            f"{s['hands_seen']:>5} {s['revealed_hands_count']:>4} {stats:>14}"
+        )
+    return "\n".join(rows)
+
+
 # ---------------------------------------------------------------------------
 # Persistent profiler
 # ---------------------------------------------------------------------------

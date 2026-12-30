@@ -71,10 +71,10 @@ _BUILTIN_SELECTORS: dict[str, Any] = {
     "board_cards": "[data-testid^='board-card-'] img[src^='data:image/svg+xml'], [data-testid='board-cards'] .card, .board-cards .card, .community-cards .card, [data-zone='board'] .card",
     "pot_amount": "[data-testid='pot-amount'], .pot-amount, .pot .amount, .pot-value, [role='img'][aria-label]:not([aria-label*=' '])",
     "to_call_amount": "[data-testid='to-call-amount'], .to-call-amount, .call-amount, .to-call-value",
-    "btn_fold": "div[tabindex='0']:has(:text-matches(\"^Fold$\")), [data-testid='btn-fold'], button.btn-fold, button[data-action='fold']",
-    "btn_check": "div[tabindex='0']:has(:text-matches(\"^Check$\")), [data-testid='btn-check'], button.btn-check, button[data-action='check']",
-    "btn_call": "div[tabindex='0']:has(:text-matches(\"^Call(?::|$)\")), [data-testid='btn-call'], button.btn-call, button[data-action='call']",
-    "btn_raise": "div[tabindex='0']:has(:text-matches(\"^(?:(?:Bet|Raise)(?::|$)|All-In:)\")), [data-testid='btn-raise'], button.btn-raise, button[data-action='raise']",
+    "btn_fold": "button:text-matches(\"^Fold$\", \"i\"), button:has(:text-matches(\"^Fold$\", \"i\")), div[tabindex='0']:text-matches(\"^Fold$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^Fold$\", \"i\")), [role='button']:text-matches(\"^Fold$\", \"i\"), [role='button']:has(:text-matches(\"^Fold$\", \"i\")), [data-testid='btn-fold'], button.btn-fold, button[data-action='fold']",
+    "btn_check": "button:text-matches(\"^Check$\", \"i\"), button:has(:text-matches(\"^Check$\", \"i\")), div[tabindex='0']:text-matches(\"^Check$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^Check$\", \"i\")), [role='button']:text-matches(\"^Check$\", \"i\"), [role='button']:has(:text-matches(\"^Check$\", \"i\")), [data-testid='btn-check'], button.btn-check, button[data-action='check']",
+    "btn_call": "button:text-matches(\"^Call(?::|[^a-z]|$)\", \"i\"), button:has(:text-matches(\"^Call(?::|[^a-z]|$)\", \"i\")), div[tabindex='0']:text-matches(\"^Call(?::|[^a-z]|$)\", \"i\"), div[tabindex='0']:has(:text-matches(\"^Call(?::|[^a-z]|$)\", \"i\")), [role='button']:text-matches(\"^Call(?::|[^a-z]|$)\", \"i\"), [role='button']:has(:text-matches(\"^Call(?::|[^a-z]|$)\", \"i\")), [data-testid='btn-call'], button.btn-call, button[data-action='call']",
+    "btn_raise": "button:text-matches(\"^(?:(?:Bet|Raise(?: to)?)(?::|[^a-z]|$)|All[ -]In(?::|[^a-z])|All In$)\", \"i\"), button:has(:text-matches(\"^(?:(?:Bet|Raise(?: to)?)(?::|[^a-z]|$)|All[ -]In(?::|[^a-z])|All In$)\", \"i\")), div[tabindex='0']:text-matches(\"^(?:(?:Bet|Raise(?: to)?)(?::|[^a-z]|$)|All[ -]In(?::|[^a-z])|All In$)\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:(?:Bet|Raise(?: to)?)(?::|[^a-z]|$)|All[ -]In(?::|[^a-z])|All In$)\", \"i\")), [role='button']:text-matches(\"^(?:(?:Bet|Raise(?: to)?)(?::|[^a-z]|$)|All[ -]In(?::|[^a-z])|All In$)\", \"i\"), [role='button']:has(:text-matches(\"^(?:(?:Bet|Raise(?: to)?)(?::|[^a-z]|$)|All[ -]In(?::|[^a-z])|All In$)\", \"i\")), [data-testid='btn-raise'], button.btn-raise, button[data-action='raise']",
     "raise_input": "input[inputmode='numeric'], [data-testid='raise-input'], input.raise-input, input[name='raise-amount']",
     "raise_confirm": "[data-testid='raise-confirm'], button.raise-confirm, button[data-action='confirm-raise']",
     "btn_rebuy": "button:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), div[tabindex='0']:has(:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\")), [role='button']:text-matches(\"(^|[^a-z])(?:Rebuy|Top Up|Add Chips|Reload|Play Again|Buy In)([^a-z]|$)\", \"i\"), [data-testid='btn-rebuy'], button.btn-rebuy, button[data-action='rebuy']",
@@ -161,6 +161,35 @@ _EXTRACT_JS = r"""
     catch (e) { t = el.textContent || ""; }
     if (!t && el.tagName === "INPUT") t = el.value || "";
     return String(t).replace(/\s+/g, " ").trim().slice(0, 200);
+  };
+  const normalizeActionText = (el) => {
+    if (!el) return "";
+    let t = textOf(el);
+    if (!t && el.tagName === "INPUT") t = String(el.value || "").trim();
+    // Nested inline spans concatenate without whitespace ("Call138",
+    // "Raise to45"); insert a separator between a trailing word and digits so
+    // multi-line/nested action labels normalise to "Call 138" / "Raise to 45".
+    return String(t).replace(/([A-Za-z])(\d)/g, "$1 $2").replace(/\s+/g, " ").trim();
+  };
+  const actionTextRe = {
+    fold: /^fold(?:\s*:?\s*\d[\d,.]*)?$/i,
+    check: /^check(?:\s*:?\s*\d[\d,.]*)?$/i,
+    call: /^call(?:\s*:?\s*\d[\d,.]*)?$/i,
+    raise: /^(?:(?:bet|raise(?:\s+to)?)(?:\s*:?\s*\d[\d,.]*)?|all[\s-]*in\s*:?\s*\d[\d,.]*|all[\s-]*in:|all\s+in)$/i
+  };
+  const isActionLabel = (t) => Object.keys(actionTextRe).some((k) => actionTextRe[k].test(t));
+  const clickableByActionText = (key) => {
+    const re = actionTextRe[key];
+    if (!re) return null;
+    const els = safeAll('button, [role="button"], div[tabindex="0"], span[tabindex="0"], a');
+    const seen = new Set();
+    for (const el of els) {
+      if (seen.has(el) || !isVisible(el)) continue;
+      seen.add(el);
+      const t = normalizeActionText(el);
+      if (t && t.length <= 60 && re.test(t)) return el;
+    }
+    return null;
   };
   const collectInfo = (el) => {
     const attrs = {};
@@ -654,9 +683,10 @@ _EXTRACT_JS = r"""
 
     const actionSelectors = {fold: sel.btn_fold, check: sel.btn_check, call: sel.btn_call, raise: sel.btn_raise};
     for (const key of Object.keys(actionSelectors)) {
-      const el = findBest(actionSelectors[key]);
+      let el = findBest(actionSelectors[key]);
+      if (!el) el = clickableByActionText(key);
       if (el) {
-        out.buttons[key] = {found: true, visible: isVisible(el), enabled: isEnabled(el), text: textOf(el), selector: actionSelectors[key]};
+        out.buttons[key] = {found: true, visible: isVisible(el), enabled: isEnabled(el), text: normalizeActionText(el), selector: actionSelectors[key]};
       } else {
         out.buttons[key] = {found: false, visible: false, enabled: false, text: "", selector: actionSelectors[key]};
       }
@@ -668,17 +698,18 @@ _EXTRACT_JS = r"""
     if (rc) out.raise_confirm = {found: true, visible: isVisible(rc), enabled: isEnabled(rc), text: textOf(rc), selector: sel.raise_confirm};
 
     // Gambit action buttons are Pressable divs with tabindex="0" (no role);
-    // keep only exact action-label text so seat tags ("FOLD Wendy 200"),
-    // sizing presets ("1/3", "Pot", bare "All-In") and nav controls are ignored.
-    const divActionRe = /^(?:fold|check|check\/fold|call(?::.*)?|bet(?::.*)?|raise(?::.*)?|all-in:.*)$/i;
+    // keep only normalised action-label text so seat tags ("FOLD Wendy 200"),
+    // sizing presets ("1/3", "Pot", bare hyphenated "All-In") and nav controls
+    // are ignored.  Multi-line/nested labels ("Call\n138", "All-In\n293",
+    // "All In", "Bet\n20", "Raise to\n45") normalise cleanly into actions.
     const btnEls = safeAll('button, [role="button"], input[type="button"], input[type="submit"], a.btn, a[role="button"], div[tabindex="0"], span[tabindex="0"]');
     const seenBtn = new Set();
     for (const el of btnEls) {
       if (seenBtn.has(el)) continue;
       if (!isVisible(el)) continue;
-      const t = textOf(el) || String(el.value || "").trim();
+      const t = normalizeActionText(el) || String(el.value || "").trim();
       const isNative = el.tagName === "BUTTON" || el.tagName === "INPUT" || el.tagName === "A" || el.getAttribute("role") === "button";
-      if (!isNative && !divActionRe.test(t)) continue;
+      if (!isNative && !isActionLabel(t)) continue;
       seenBtn.add(el);
       out.visible_buttons.push({
         text: t.slice(0, 80), visible: true, enabled: isEnabled(el),

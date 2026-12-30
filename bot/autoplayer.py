@@ -26,6 +26,7 @@ import json
 import math
 import os
 import random
+import re
 import signal
 import sys
 import time
@@ -47,7 +48,11 @@ from engine.profiler import (
     DEFAULT_MIN_HANDS,
     BotProfiler,
     classify_bot,
-    format_learned_stats,
+    format_learning_meter,
+    format_learning_stats,
+    format_session_learning_table,
+    learning_metrics,
+    normalize_seat_name,
 )
 
 DEFAULT_POLL_MS = 800
@@ -191,7 +196,11 @@ class HudPrinter:
             profile = profile_info.get("profile") or profile_info
             learned_type = str(profile_info.get("bot_type") or decision["bot_type"])
             learned_label = ARCHETYPES.get(learned_type, {}).get("label", learned_type)
-            vs_txt = f"vs {seat_name} (learned: {learned_label}, {format_learned_stats(profile)})"
+            meter = format_learning_meter(profile, min_hands=DEFAULT_MIN_HANDS)
+            vs_txt = (
+                f"vs {seat_name} [{meter}] · {learned_label} "
+                f"({format_learning_stats(profile)})"
+            )
         tier = TIER_LABELS.get(decision["tier"], decision["tier"])
         ev = float(decision["ev_bb"])
         ev_txt = ("+" if ev > 0 else "−" if ev < 0 else "") + f"{abs(ev):.2f}"
@@ -262,6 +271,39 @@ class HudPrinter:
     def next_hand_acted(self, hand_id: str = "") -> None:
         suffix = f" (hand {hand_id})" if hand_id else ""
         self.emit(self.paint(f"[SHOWDOWN] clicked Next Hand{suffix}", "green", "bold"))
+
+    def learn(
+        self,
+        seat_name: str,
+        profile: Mapping[str, Any],
+        bot_type: str,
+        *,
+        hand_delta: int = 0,
+        reveal_delta: int = 0,
+        min_hands: int = DEFAULT_MIN_HANDS,
+    ) -> None:
+        meter = format_learning_meter(profile, min_hands=min_hands)
+        label = ARCHETYPES.get(bot_type, {}).get("label", bot_type)
+        parts: list[str] = []
+        if hand_delta > 0:
+            parts.append(f"+{hand_delta}h")
+        if reveal_delta > 0:
+            parts.append(f"+{reveal_delta} rev")
+        if not parts:
+            parts.append("+0h")
+        self.emit(
+            self.paint(
+                f"[LEARN] {seat_name} [{meter}] ({', '.join(parts)} -> {label})",
+                "cyan",
+                "bold",
+            )
+        )
+
+    def session_learning_table(self, profiles: Mapping[str, Mapping[str, Any]]) -> None:
+        if not profiles:
+            return
+        self.emit(self.paint("Session Learning Table", "cyan", "bold"))
+        self.emit(format_session_learning_table(profiles, min_hands=DEFAULT_MIN_HANDS))
 
 
 # ---------------------------------------------------------------------------
@@ -405,6 +447,47 @@ def execute_next_hand(page: Any, selectors: Mapping[str, Any], pointer: HumanPoi
     return pointer.click(target)
 
 
+_ACTION_LABEL_PATTERNS: dict[str, re.Pattern[str]] = {
+    "fold": re.compile(r"^fold(?:\s*:?\s*\d[\d,.]*)?$", re.I),
+    "check": re.compile(r"^check(?:\s*:?\s*\d[\d,.]*)?$", re.I),
+    "call": re.compile(r"^call(?:\s*:?\s*\d[\d,.]*)?$", re.I),
+    "raise": re.compile(
+        r"^(?:(?:bet|raise(?:\s+to)?)(?:\s*:?\s*\d[\d,.]*)?"
+        r"|all[\s-]*in\s*:?\s*\d[\d,.]*|all[\s-]*in:|all\s+in)$",
+        re.I,
+    ),
+}
+
+
+def _normalize_action_label(text: Any) -> str:
+    collapsed = " ".join(str(text or "").split())
+    return re.sub(r"([A-Za-z])(\d)", r"\1 \2", collapsed)
+
+
+def _find_action_by_text(page: Any, action: str) -> Any | None:
+    """Locate a visible+enabled clickable control by normalised action label."""
+    pattern = _ACTION_LABEL_PATTERNS.get(action)
+    if pattern is None:
+        return None
+    selector = 'button, [role="button"], div[tabindex="0"], span[tabindex="0"], a'
+    try:
+        loc = page.locator(selector)
+        count = min(loc.count(), 80)
+    except Exception:  # noqa: BLE001
+        return None
+    for i in range(count):
+        candidate = loc.nth(i)
+        try:
+            if not (candidate.is_visible() and candidate.is_enabled()):
+                continue
+            text = _normalize_action_label(candidate.inner_text(timeout=300))
+        except Exception:  # noqa: BLE001
+            continue
+        if text and len(text) <= 60 and pattern.match(text):
+            return candidate
+    return None
+
+
 def execute_action(
     page: Any,
     decision: Mapping[str, Any],
@@ -422,6 +505,8 @@ def execute_action(
 
     if action in ("fold", "check", "call"):
         target = _first_actionable(page, str(selectors.get("btn_" + action) or ""))
+        if target is None:
+            target = _find_action_by_text(page, action)
         if target is None:
             return False
         return pointer.click(target)
@@ -441,6 +526,8 @@ def execute_action(
             # Make sure there is something to submit before typing anything:
             # never touch the page when the whole raise flow cannot complete.
             raise_loc = _first_actionable(page, raise_sel)
+            if raise_loc is None:
+                raise_loc = _find_action_by_text(page, "raise")
             if raise_loc is None:
                 return False
         # Focus + type the sizing like a human would.
@@ -474,6 +561,8 @@ def execute_action(
 
     # No usable amount input: click Raise and let the site apply its default.
     raise_loc = _first_actionable(page, raise_sel)
+    if raise_loc is None:
+        raise_loc = _find_action_by_text(page, "raise")
     if raise_loc is None:
         return False
     return pointer.click(raise_loc)
@@ -527,6 +616,12 @@ class AutoPlayer:
         self._showdown_log_guard = TurnGuard()
         self._see_result_guard = TurnGuard()
         self._next_hand_guard = TurnGuard()
+        # Live learning session state: display names, per-seat previous meter
+        # snapshot for [LEARN] deltas, and hand ids for the 25-hand table.
+        self._session_seat_names: dict[str, str] = {}
+        self._learn_last: dict[str, dict[str, Any]] = {}
+        self._session_hand_ids: set[str] = set()
+        self._last_table_hand_count = 0
 
     # -- opponent profiling ------------------------------------------------
     def _parse_state(self, raw: Mapping[str, Any]) -> GameState:
@@ -790,15 +885,28 @@ class AutoPlayer:
 
         Runs on every poll *before* the hero-turn gate, so showdown reveals
         are captured even when ``hero_turn`` is False or Hero folded earlier.
+        Also tracks per-session bots and emits ``[LEARN]`` deltas / the
+        periodic Session Learning Table.
         """
-        if not self.auto_profile or not state.opponents:
+        if not state.opponents:
+            return
+        for seat in state.opponents:
+            seat_name, _status, _cards = self._seat_data(seat)
+            key = normalize_seat_name(seat_name)
+            if key and key not in self._session_seat_names:
+                self._session_seat_names[key] = seat_name
+        if not self.auto_profile:
             return
         hand_id = self._hand_id_for_state(state)
         before = self.profiler.profiles
+        observed_names: dict[str, str] = {}
         for seat in state.opponents:
             seat_name, status, cards = self._seat_data(seat)
             if not seat_name:
                 continue
+            key = normalize_seat_name(seat_name)
+            if key:
+                observed_names[key] = seat_name
             if cards:
                 self.profiler.observe_showdown(
                     seat_name,
@@ -819,15 +927,75 @@ class AutoPlayer:
                     facing_bet=state.to_call > 0,
                     save=False,
                 )
+
+        fallback = getattr(self.args, "bot_type", DEFAULT_BOT_TYPE)
+        for key, seat_name in observed_names.items():
+            new_profile = self.profiler.get(seat_name)
+            prev = self._learn_last.get(key)
+            if prev is None:
+                baseline = before.get(key) or {}
+            else:
+                baseline = prev
+            prev_hands = int(baseline.get("hands_seen", 0) or 0)
+            prev_reveals = int(baseline.get("revealed_hands_count", 0) or 0)
+            new_hands = int(new_profile.get("hands_seen", 0) or 0)
+            new_reveals = int(new_profile.get("revealed_hands_count", 0) or 0)
+            hand_delta = max(0, new_hands - prev_hands)
+            reveal_delta = max(0, new_reveals - prev_reveals)
+            new_metrics = learning_metrics(new_profile, min_hands=DEFAULT_MIN_HANDS)
+            new_tier = str(new_metrics["tier"])
+            archetype = classify_bot(new_profile, fallback, min_hands=DEFAULT_MIN_HANDS)
+            if prev is not None:
+                prev_tier = str(prev.get("tier", ""))
+                prev_archetype = str(prev.get("archetype", ""))
+            else:
+                before_profile = before.get(key) or {}
+                prev_tier = str(learning_metrics(before_profile, min_hands=DEFAULT_MIN_HANDS)["tier"])
+                prev_archetype = classify_bot(before_profile, fallback, min_hands=DEFAULT_MIN_HANDS)
+            level_up = new_tier != prev_tier or archetype != prev_archetype
+            if reveal_delta > 0 or level_up:
+                self.printer.learn(
+                    seat_name,
+                    new_profile,
+                    archetype,
+                    hand_delta=hand_delta,
+                    reveal_delta=reveal_delta,
+                    min_hands=DEFAULT_MIN_HANDS,
+                )
+            self._learn_last[key] = {
+                "hands_seen": new_hands,
+                "revealed_hands_count": new_reveals,
+                "tier": new_tier,
+                "archetype": archetype,
+            }
+
         if self.profiler.auto_save and self.profiler.profiles != before:
             self.profiler.save()
+
+        if hand_id and hand_id not in self._session_hand_ids:
+            self._session_hand_ids.add(hand_id)
+            hand_count = len(self._session_hand_ids)
+            if hand_count > 0 and hand_count % 25 == 0 and hand_count != self._last_table_hand_count:
+                self._last_table_hand_count = hand_count
+                self._print_session_learning_table()
+
+    def _session_profiles(self) -> dict[str, dict[str, int]]:
+        profiles: dict[str, dict[str, int]] = {}
+        for key, display_name in self._session_seat_names.items():
+            profiles[display_name] = self.profiler.get(key)
+        return profiles
+
+    def _print_session_learning_table(self) -> None:
+        profiles = self._session_profiles()
+        if profiles:
+            self.printer.session_learning_table(profiles)
 
     def _profile_target(self, state: GameState) -> tuple[Any | None, dict[str, int] | None, str, dict[str, Any] | None]:
         """Pick the most-observed active opponent and its playbook archetype.
 
-        Returns ``(seat, profile, bot_type, profile_info)``.  ``profile_info`` is
-        only populated once the selected opponent has reached ``min_hands`` so
-        the HUD can show the learned tag (and old static HUD lines stay intact).
+        Returns ``(seat, profile, bot_type, profile_info)``.  ``profile_info``
+        carries the selected opponent's seat name, live profile and learned
+        archetype so the HUD can render the Learning Meter on every turn.
         """
         fallback = self.args.bot_type
         if not self.auto_profile:
@@ -854,13 +1022,11 @@ class AutoPlayer:
         if best_seat is None or best_profile is None:
             return None, None, fallback, None
         bot_type = classify_bot(best_profile, fallback, min_hands=DEFAULT_MIN_HANDS)
-        profile_info: dict[str, Any] | None = None
-        if best_profile["hands_seen"] >= DEFAULT_MIN_HANDS:
-            profile_info = {
-                "seat_name": best_name,
-                "profile": best_profile,
-                "bot_type": bot_type,
-            }
+        profile_info: dict[str, Any] = {
+            "seat_name": best_name,
+            "profile": best_profile,
+            "bot_type": bot_type,
+        }
         return best_seat, best_profile, bot_type, profile_info
 
     # -- signals -----------------------------------------------------------
@@ -1013,8 +1179,24 @@ class AutoPlayer:
             return {"status": "decided", "decision": decision, "state": state}
 
         if decision["action"] == ACTION_NONE:
-            self.printer.warn("no safe action for this state; skipping without clicking")
-            self.guard.mark(state.fingerprint)
+            raw_buttons: list[str] = []
+            seen_labels: set[str] = set()
+            candidates = raw.get("visible_buttons") if isinstance(raw, Mapping) else None
+            if isinstance(candidates, Iterable) and not isinstance(candidates, (str, bytes)):
+                for candidate in candidates:
+                    if isinstance(candidate, Mapping):
+                        if candidate.get("visible") is False:
+                            continue
+                        text = str(candidate.get("text") or candidate.get("label") or "").strip()
+                    else:
+                        text = str(candidate or "").strip()
+                    if text and text not in seen_labels:
+                        seen_labels.add(text)
+                        raw_buttons.append(text)
+            self.printer.warn(
+                "no safe action for this state; skipping without clicking "
+                f"(raw buttons: {raw_buttons})"
+            )
             return {"status": "decided", "decision": decision, "state": state}
 
         # ---- LIVE: human-like pause, then re-verify before clicking -------
@@ -1127,6 +1309,7 @@ class AutoPlayer:
             self.printer.info("interrupted; browser closed and profile saved cleanly")
         else:
             self.printer.info("auto-player finished; browser closed")
+        self._print_session_learning_table()
         return exit_code
 
 

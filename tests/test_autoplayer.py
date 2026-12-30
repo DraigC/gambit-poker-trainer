@@ -675,7 +675,10 @@ def test_hud_prints_learned_opponent_profile_line() -> None:
         "seat_name": "BotName", "profile": profile, "bot_type": "lag",
     })
     line = stream.getvalue().splitlines()[1].strip()
-    assert line.startswith("vs BotName (learned: LAG, 24h | VPIP 54% AF 2.8 Bluff 38%) · Strong · 55–74% | EV ")
+    assert line.startswith(
+        "vs BotName [█████░░░░░ 50% Solid] · LAG "
+        "(24h, 8 rev | VPIP 54% AF 2.8 Bluff 38%) · Strong · 55–74% | EV "
+    )
     assert line.endswith("+EV Call")
 
 
@@ -696,7 +699,7 @@ def test_autoplayer_observes_opponents_and_uses_learned_archetype(tmp_path, monk
     assert decision["bot_type"] == "lag"
     assert decision["exploit"] == EXPLOIT_MATRIX["lag"]["Flop"]["strong"]
     out = stream.getvalue()
-    assert "vs Wendy (learned: LAG, 10h | VPIP 90% AF 3.1 Bluff 0%)" in out
+    assert "vs Wendy [█░░░░░░░░░ 14% Cold] · LAG (10h, 0 rev | VPIP 90% AF 3.1 Bluff 0%)" in out
     assert "vs Calling Station · Strong" not in out
     # Profile persisted after observation (current hand counters included).
     reloaded = BotProfiler(path)
@@ -719,7 +722,7 @@ def test_autoplayer_profile_target_ignores_folded_seats(tmp_path, monkeypatch) -
     result = player._cycle()
     assert result["decision"]["bot_type"] == "lag"
     out = stream.getvalue()
-    assert "vs ActiveLAG (learned: LAG," in out
+    assert "vs ActiveLAG [" in out and "· LAG (" in out
     assert "FoldedNit" not in out
 
 
@@ -1184,3 +1187,123 @@ def test_autoplayer_see_result_advances_when_card_count_stabilizes(tmp_path, mon
     assert "[SHOWDOWN] Revealed hands: Isabel 5c Ts (FOLD)" in out
     assert "[SHOWDOWN] clicked Next Hand" in out
     assert profiler.get("Isabel")["revealed_hands_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Learning meter HUD, [LEARN] deltas, session table, ACTION_NONE guard
+# ---------------------------------------------------------------------------
+
+def test_hud_learn_line_matches_compact_delta_format() -> None:
+    stream = io.StringIO()
+    printer = HudPrinter(color=False, stream=stream)
+    profile = {
+        "hands_seen": 40, "vpip_hands": 20, "pfr_hands": 5,
+        "bets_raises": 10, "calls": 10, "folds_to_bet": 0,
+        "revealed_hands_count": 9, "revealed_bluffs": 0,
+        "revealed_traps": 0, "revealed_values": 0,
+    }
+    printer.learn("Jade", profile, "calling_station", hand_delta=1, reveal_delta=1)
+    assert stream.getvalue().strip() == (
+        "[LEARN] Jade [███████░░░ 74% Solid] (+1h, +1 rev -> Calling Station)"
+    )
+
+
+def test_autoplayer_prints_learn_delta_when_showdown_adds_reveal(tmp_path) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    for _ in range(40):
+        profiler.record_hand(
+            "Jade", vpip=True, aggressive=True, bets_raises=1, calls=2, save=False,
+        )
+    profiler.save()
+    stream = io.StringIO()
+    args = build_parser().parse_args(["--dry-run", "--profiles-path", str(path), "--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    state = GameState(
+        hero_cards=["4s", "5d"], board_cards=["As", "3s", "Ah"], pot=22.0, to_call=0.0,
+        available_buttons=[], turn_indicator_active=False, is_hero_turn=False,
+        street="Flop", fingerprint="reveal",
+        opponents=[OpponentSeat(seat_name="Jade", status="WINNER", revealed_cards=["5c", "Ts"])],
+    )
+    player._observe_opponents(state)
+    out = stream.getvalue()
+    assert "[LEARN] Jade [" in out
+    assert "(+1h, +1 rev -> Calling Station)" in out
+
+
+def test_session_learning_table_lists_observed_bots(tmp_path) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    stream = io.StringIO()
+    args = build_parser().parse_args(["--dry-run", "--profiles-path", str(path), "--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    state = GameState(
+        hero_cards=["Ah", "Kd"], board_cards=["Qs", "Jh", "2c"], pot=100.0, to_call=50.0,
+        available_buttons=["fold", "call", "raise"], turn_indicator_active=True,
+        is_hero_turn=True, street="Flop", fingerprint="session-table",
+        opponents=[
+            OpponentSeat(seat_name="Alexandra", status="CALL"),
+            OpponentSeat(seat_name="Jade", status="FOLD"),
+        ],
+    )
+    player._observe_opponents(state)
+    player._print_session_learning_table()
+    out = stream.getvalue()
+    assert "Session Learning Table" in out
+    assert "Name" in out and "Meter" in out and "Tier" in out and "Archetype" in out
+    assert "Alexandra" in out and "Jade" in out
+    assert "Hands" in out and "Rev" in out and "VPIP/AF/Bluff" in out
+
+
+def test_session_learning_table_prints_every_25_hands(tmp_path) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path, auto_save=False)
+    stream = io.StringIO()
+    args = build_parser().parse_args(["--dry-run", "--profiles-path", str(path), "--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    deck = [r + s for r in "23456789TJQKA" for s in "shdc"]
+    for idx in range(25):
+        state = GameState(
+            hero_cards=deck[idx * 2: idx * 2 + 2], board_cards=[], pot=3.0, to_call=1.0,
+            available_buttons=["fold", "call", "raise"], turn_indicator_active=True,
+            is_hero_turn=True, street="Preflop", fingerprint=f"h{idx}",
+            opponents=[OpponentSeat(seat_name="Alexandra", status="CALL")],
+        )
+        player._observe_opponents(state)
+    out = stream.getvalue()
+    assert out.count("Session Learning Table") == 1
+    assert "Alexandra" in out
+
+
+def test_action_none_does_not_lock_turn_guard_and_logs_raw_buttons(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    snap = _player_snapshot([], to_call=0, buttons=("fold",))
+    snap["visible_buttons"] = [
+        {"text": "Fold", "visible": True, "enabled": True},
+        {"text": "Sit Out", "visible": True, "enabled": True},
+    ]
+    stream = io.StringIO()
+    player = _profile_player(
+        ["--live", "--bot-type", "calling_station", "--profiles-path", str(path)],
+        stream, profiler, monkeypatch, snap,
+    )
+    first = player._cycle()
+    second = player._cycle()
+    assert first["status"] == "decided"
+    assert first["decision"]["action"] == "none"
+    # ACTION_NONE must not lock the turn: the next poll re-evaluates immediately.
+    assert second["status"] == "decided"
+    assert first["state"].fingerprint not in player.guard
+    out = stream.getvalue()
+    assert "no safe action for this state; skipping without clicking (raw buttons:" in out
+    assert "'Fold'" in out and "'Sit Out'" in out

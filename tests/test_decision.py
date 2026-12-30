@@ -531,6 +531,44 @@ def test_preflop_raise_and_3bet_tighten_required_equity() -> None:
     assert any("preflop 3-bet/all-in range-tightness penalty +18%" in n for n in vs_3bet["notes"])
 
 
+def test_preflop_3bet_penalty_scales_by_archetype() -> None:
+    # TdQd facing a 3-bet in a multiway pot sits between the +8% and +18%
+    # thresholds: defends vs LAG, folds vs calling stations / trappers.
+    def facing_3bet(bot: str) -> dict:
+        state = GameState(
+            hero_cards=["Td", "Qd"], board_cards=[], pot=60.0, to_call=15.0,
+            available_buttons=list(ALL_BUTTONS), turn_indicator_active=True,
+            is_hero_turn=True, street="Preflop", fingerprint="3bet",
+            hero_stack=200.0, big_blind=1.0,
+        )
+        return decide(
+            state, bot_type=bot, opponents=3, iterations=5000, rng=random.Random(7),
+        )
+
+    lag = facing_3bet("lag")
+    station = facing_3bet("calling_station")
+    trapper = facing_3bet("trapper")
+    tag = facing_3bet("tag")
+    nit = facing_3bet("nit")
+
+    assert lag["required_equity_penalty_pct"] == 8.0
+    assert lag["action"] != "fold"
+    assert any("+8%" in n and "archetype: lag" in n for n in lag["notes"])
+
+    assert station["required_equity_penalty_pct"] == 18.0
+    assert station["action"] == "fold"
+    assert any("+18%" in n and "archetype: calling_station" in n for n in station["notes"])
+
+    assert trapper["required_equity_penalty_pct"] == 18.0
+    assert trapper["action"] == "fold"
+    assert any("+18%" in n and "archetype: trapper" in n for n in trapper["notes"])
+
+    assert tag["required_equity_penalty_pct"] == 12.0
+    assert any("+12%" in n and "archetype: tag" in n for n in tag["notes"])
+    assert nit["required_equity_penalty_pct"] == 18.0
+    assert any("+18%" in n and "archetype: nit" in n for n in nit["notes"])
+
+
 @pytest.mark.parametrize("hero", [["Qs", "6d"], ["Qs", "4d"], ["5s", "4s"]])
 def test_deep_preflop_call_offs_with_trash_or_54s_fold(hero: list[str]) -> None:
     d = decide_fixed(hero, [], 60, 60, ALL_BUTTONS, bot="calling_station")

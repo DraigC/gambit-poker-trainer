@@ -661,6 +661,12 @@ def _info_text(info: Any) -> str:
     return _as_text(info)
 
 
+def _normalize_button_text(text: Any) -> str:
+    """Collapse whitespace and split letter/digit run-ons in action labels."""
+    collapsed = " ".join(str(text or "").split())
+    return re.sub(r"([A-Za-z])(\d)", r"\1 \2", collapsed)
+
+
 def _button_available(info: Any) -> bool:
     """A configured button is available when found, visible and enabled."""
     if not isinstance(info, Mapping):
@@ -761,7 +767,7 @@ def parse_game_state(
         # Configured selector found nothing: fall back to visible button text.
         pattern = _BUTTON_TEXT_PATTERNS[action]
         for candidate in visible_list:
-            if _button_available(candidate) and pattern.search(_info_text(candidate)):
+            if _button_available(candidate) and pattern.search(_normalize_button_text(_info_text(candidate))):
                 available.append(action)
                 break
 

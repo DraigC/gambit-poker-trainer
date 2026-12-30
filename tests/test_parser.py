@@ -637,3 +637,23 @@ def test_parse_game_state_extracts_hero_stack_and_spr() -> None:
         zero = parse_game_state(_snapshot(**override))
         assert zero.hero_stack == 0.0
         assert zero.spr == 0.0 and zero.stack_bb == 0.0
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("Call\n138", "call"),
+        ("Call138", "call"),
+        ("All-In\n293", "raise"),
+        ("All-In293", "raise"),
+        ("All In", "raise"),
+        ("Bet\n20", "raise"),
+        ("Raise to\n45", "raise"),
+    ],
+)
+def test_parse_game_state_normalizes_multiline_button_labels(label: str, expected: str) -> None:
+    snap = _snapshot(
+        buttons={key: _btn(found=False) for key in ("fold", "check", "call", "raise")},
+        visible_buttons=[{"text": label, "visible": True, "enabled": True}],
+    )
+    state = parse_game_state(snap)
+    assert state.available_buttons == [expected]

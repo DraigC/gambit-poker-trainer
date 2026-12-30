@@ -87,7 +87,13 @@ cd /home/draig/opencode-lab/poker-trainer
   ```
 
   followed by the archetype/tier/EV/verdict line, the playbook cell, and its
-  reasoning.
+  reasoning. Action-bar controls (`button`, `div[tabindex="0"]`,
+  `[role="button"]`) are normalised across whitespace/line breaks and nested
+  spans, so multi-line labels such as `Call\n138`, `All-In\n293`, `All In`,
+  `Bet\n20` and `Raise to\n45` parse as `call`/`raise` and are matched when
+  clicking. If no safe action is available (`Action: NONE`), the bot logs the
+  raw visible button labels and skips without locking the `TurnGuard`, so the
+  next poll re-evaluates immediately.
 - `--live` prints the same HUD with `(LIVE)`, waits a random 1.2–2.8 s, re-reads
   and re-parses the table (aborting the click if cards/pot/turn changed or the
   chosen button vanished), moves the pointer with jitter, and clicks. Each
@@ -133,8 +139,18 @@ cd /home/draig/opencode-lab/poker-trainer
   `lag`; VPIP <22% + AF <1.5 → `nit`; otherwise `tag`. On each turn the active
   (non-`FOLD`) most-observed opponent's learned archetype is passed to
   `bot/decision.py` instead of the static `--bot-type`; below 10 hands it falls
-  back to `--bot-type`. The HUD shows the learned profile, e.g.
-  `vs BotName (learned: LAG, 24h | VPIP 54% AF 2.8 Bluff 38%)`.
+  back to `--bot-type`. The HUD shows a live **Learning Meter** on every
+  decision turn: confidence blends hands seen (up to 70%, saturating at 50
+  hands) with revealed hands (up to 30%, saturating at 15 reveals), tiers are
+  `Cold` (<10h or <20%), `Warming` 20–49%, `Solid` 50–79%, and `Locked` ≥80%,
+  rendered as a 10-slot bar, e.g.
+  `vs Alexandra [████████░░ 82% Locked] · TAG (102h, 18 rev | VPIP 17% AF 2.6 Bluff 0%)`.
+  When a showdown adds reveal data or changes the tier/archetype, a compact
+  delta line is printed: `[LEARN] Jade [███████░░░ 74% Solid] (+1h, +1 rev -> Calling Station)`.
+  Every 25 observed hands and on clean shutdown (including Ctrl+C) the bot
+  prints a compact **Session Learning Table** with Name, Meter, Tier,
+  Archetype, Hands, Reveals, and VPIP/AF/Bluff% for every bot observed in the
+  session.
 - Flags: `--bot-type nit|calling_station|tag|lag|trapper` (default
   `calling_station`), `--opponents N` (default `1`; used as fallback when no
   non-hero seats are parsed — live decisions dynamically count non-folded
@@ -169,11 +185,15 @@ Built on `engine.equity.monte_carlo_equity(..., iterations=2500)` +
   raw 6-way equity is low — strong/medium hands (`66+`, `ATs+`, `AJo+`, `KQs`,
   `KQo`, `QJs`, `JTs`) open-raise to `2.5–3 bb`, while small pairs, suited
   aces/connectors call or iso-raise in unopened/single-limped pots. Facing a
-  preflop raise (≥4 bb) / 3-bet or all-in (≥12 bb) adds +10% / +18%
-  required-equity range-tightness penalties and only continues with strong
-  hands (pairs, broadways, suited aces/connectors), with premium-only deep
-  50–180 bb call-offs; turn/river bets ≥60% pot or all-in add a +12%
-  polarized-range penalty. Hero stack comes from
+  preflop raise (≥4 bb) adds a +10% required-equity range-tightness penalty;
+  facing a preflop 3-bet or all-in (≥12 bb) the penalty scales by the learned
+  opponent archetype: `nit`/`trapper`/`calling_station` +18%, `tag` +12%,
+  `lag` +8% (the decision `Note:` logs the exact penalty and archetype), and
+  only continues with strong hands (pairs, broadways, suited
+  aces/connectors), with premium-only deep 50–180 bb call-offs (e.g. `Td Qd`
+  defends vs a `lag` 3-bet at +8% but folds vs `calling_station`/`trapper` at
+  +18%); turn/river bets ≥60% pot or all-in add a +12% polarized-range
+  penalty. Hero stack comes from
   `[data-testid="hero-seat-block"] [data-testid="seat-stack"]` and the HUD shows
   `Stack: N bb | SPR: X`. Short stacks (≤20 bb) use preflop push/fold and
   commit at SPR ≤2 with top pair+; deep stacks (≥80 bb) tighten one-pair

@@ -318,6 +318,49 @@ def test_gambit_captured_dom_selectors_extraction_and_raise_action() -> None:
         browser.close()
 
 
+def test_multiline_call_and_allin_action_bar_extraction_and_click() -> None:
+    """Multi-line/nested Call/All-In labels parse and are clickable."""
+    selectors = browser_mod.load_selectors()
+    html = """<!doctype html><html><body>
+    <div data-testid="turn-indicator" class="turn-indicator active">Your turn</div>
+    <div data-testid="hero-cards">
+      <div class="card" data-card="Ah"></div><div class="card" data-card="Kd"></div>
+    </div>
+    <div data-testid="board-cards">
+      <div class="card" data-card="Qs"></div><div class="card" data-card="Jh"></div>
+      <div class="card" data-card="2c"></div>
+    </div>
+    <div data-testid="pot-amount">Pot: 100 BB</div>
+    <div data-testid="to-call-amount">To call: 138 BB</div>
+    <div id="actions">
+      <button id="fold" onclick="window.__clicked='fold'">Fold</button>
+      <div id="call" tabindex="0" onclick="window.__clicked='call'">
+        <span>Call</span><span>138</span>
+      </div>
+      <div id="allin" role="button" onclick="window.__clicked='allin'">
+        <div>All-In<br>293</div>
+      </div>
+    </div>
+    </body></html>"""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 900, "height": 600})
+        page.set_content(html)
+        snap = browser_mod.extract_snapshot(page, selectors)
+        labels = [b["text"] for b in snap["visible_buttons"]]
+        assert "Call 138" in labels and "All-In 293" in labels
+        state = parse_game_state(snap)
+        assert state.available_buttons == ["fold", "call", "raise"]
+        pointer = HumanPointer(page)
+        assert execute_action(page, {"action": "call"}, selectors, pointer) is True
+        assert page.evaluate("window.__clicked") == "call"
+        assert execute_action(
+            page, {"action": "raise", "amount": 293}, selectors, pointer
+        ) is True
+        assert page.evaluate("window.__clicked") == "allin"
+        browser.close()
+
+
 def test_browser_extracts_opponent_seats_and_revealed_svg_cards() -> None:
     faces = json.loads((PROJECT_ROOT / "tests" / "fixtures" / "gambit_face_cards.json").read_text(encoding="utf-8"))
     card_back = "/assets/assets/poker/cards/card-back.53f2dffb3f07c154847390d1e134e71a.png"
@@ -462,7 +505,7 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
         "Action: RAISE 55.0 (DRY-RUN)"
     )
     assert hud in out, out
-    assert "vs Calling Station · Strong · 55–74%" in out
+    assert "vs Gambit Bot [" in out and ") · Strong · 55–74%" in out
     assert "+EV Call" in out
     assert "Playbook: Value Bet 50%–60% Pot [Medium, 55% pot; bluff: Zero]" in out
     assert "Why: " + exp["reasoning"] in out
@@ -581,7 +624,10 @@ def test_dry_run_learned_profile_overrides_static_bot_type(
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
     assert "Traceback" not in out
-    assert "vs Gambit Bot (learned: LAG, 10h | VPIP 90% AF 2.7 Bluff 0%)" in out
+    assert (
+        "vs Gambit Bot [█░░░░░░░░░ 14% Cold] · LAG "
+        "(10h, 0 rev | VPIP 90% AF 2.7 Bluff 0%)"
+    ) in out
     records = parse_json_lines(out)
     assert len(records) == 1
     dec = records[0]["decision"]
@@ -630,7 +676,7 @@ def test_dry_run_default_mode_and_bot_type_switch(mock_server: MockGambitServer,
     assert exp["action"] == "call"
     assert f"Action: CALL (DRY-RUN)" in out
     assert "Playbook: Check-Call / Value-Raise" in out
-    assert "vs LAG · Strong · 55–74%" in out
+    assert "vs Gambit Bot [" in out and "· LAG (1h, 0 rev | VPIP 0% AF 0.0 Bluff 0%) · Strong · 55–74%" in out
     rec = parse_json_lines(out)[0]
     assert rec["decision"]["action"] == "call" and rec["decision"]["exploit"]["action"] == "Check-Call / Value-Raise"
     assert mock_server.snapshot_actions() == []

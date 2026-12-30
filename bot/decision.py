@@ -83,6 +83,13 @@ PREFLOP_RAISE_TO_CALL_BB = 4.0
 PREFLOP_3BET_TO_CALL_BB = 12.0
 PREFLOP_RAISE_REQUIRED_PENALTY = 10.0
 PREFLOP_3BET_REQUIRED_PENALTY = 18.0
+PREFLOP_3BET_REQUIRED_PENALTIES: dict[str, float] = {
+    "nit": 18.0,
+    "trapper": 18.0,
+    "calling_station": 18.0,
+    "tag": 12.0,
+    "lag": 8.0,
+}
 DEEP_CALL_OFF_TO_CALL_BB = 50.0
 LARGE_BET_POT_FRACTION = 0.60
 LARGE_BET_REQUIRED_PENALTY = 12.0
@@ -611,9 +618,13 @@ def decide(
 
         if to_call_bb >= PREFLOP_RAISE_TO_CALL_BB or (facing_all_in and to_call > 0):
             if to_call_bb >= PREFLOP_3BET_TO_CALL_BB or facing_all_in:
-                required_penalty += PREFLOP_3BET_REQUIRED_PENALTY
+                penalty_3bet = PREFLOP_3BET_REQUIRED_PENALTIES.get(
+                    bot_type, PREFLOP_3BET_REQUIRED_PENALTY
+                )
+                required_penalty += penalty_3bet
                 notes.append(
-                    f"preflop 3-bet/all-in range-tightness penalty +{PREFLOP_3BET_REQUIRED_PENALTY:.0f}% required equity"
+                    f"preflop 3-bet/all-in range-tightness penalty +{penalty_3bet:.0f}% "
+                    f"required equity (archetype: {bot_type})"
                 )
             else:
                 required_penalty += PREFLOP_RAISE_REQUIRED_PENALTY

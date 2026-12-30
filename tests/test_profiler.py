@@ -16,7 +16,11 @@ from engine.profiler import (
     empty_profile,
     evaluate_revealed_hand,
     format_learned_stats,
+    format_learning_meter,
+    format_learning_stats,
     format_profile_table,
+    format_session_learning_table,
+    learning_metrics,
     import_hand_history,
     main as profiler_main,
     normalize_seat_name,
@@ -224,6 +228,57 @@ def test_format_learned_stats_matches_hud_example() -> None:
         revealed_hands_count=8, revealed_bluffs=3,
     )
     assert format_learned_stats(profile) == "24h | VPIP 54% AF 2.8 Bluff 38%"
+    assert format_learning_stats(profile) == "24h, 8 rev | VPIP 54% AF 2.8 Bluff 38%"
+
+
+def test_learning_metrics_tiers_bar_blend_and_clamping() -> None:
+    cold = learning_metrics(None)
+    assert cold == {"confidence_pct": 0, "tier": "Cold", "bar": "░░░░░░░░░░"}
+
+    # Under min_hands stays Cold even though confidence is nonzero.
+    ten = learning_metrics(_profile(hands_seen=10))
+    assert ten["confidence_pct"] == 14 and ten["tier"] == "Cold"
+    assert ten["bar"] == "█░░░░░░░░░"
+    assert learning_metrics(_profile(hands_seen=10), min_hands=5)["tier"] == "Cold"
+
+    # 25 hands (35%) + 5 reveals (10%) = 45% -> Warming.
+    warming = learning_metrics(_profile(hands_seen=25, revealed_hands_count=5))
+    assert warming["confidence_pct"] == 45 and warming["tier"] == "Warming"
+    assert warming["bar"] == "█████░░░░░"
+
+    # 40 hands (56%) + 9 reveals (18%) = 74% -> Solid, 7 filled slots.
+    solid = learning_metrics(_profile(hands_seen=40, revealed_hands_count=9))
+    assert solid == {"confidence_pct": 74, "tier": "Solid", "bar": "███████░░░"}
+
+    # 50+ hands and 15+ reveals saturate at 100% Locked.
+    locked = learning_metrics(_profile(hands_seen=120, revealed_hands_count=40))
+    assert locked == {"confidence_pct": 100, "tier": "Locked", "bar": "██████████"}
+
+    # Exact tier boundary: 50% Solid, 80% Locked.
+    assert learning_metrics(_profile(hands_seen=50, revealed_hands_count=4))["confidence_pct"] == 78
+    assert learning_metrics(_profile(hands_seen=50, revealed_hands_count=4))["tier"] == "Solid"
+    assert learning_metrics(_profile(hands_seen=50, revealed_hands_count=5))["confidence_pct"] == 80
+    assert learning_metrics(_profile(hands_seen=50, revealed_hands_count=5))["tier"] == "Locked"
+
+    profile = _profile(hands_seen=40, revealed_hands_count=9)
+    assert format_learning_meter(profile) == "███████░░░ 74% Solid"
+
+
+def test_format_session_learning_table_contains_all_columns() -> None:
+    profiles = {
+        "Alexandra": _profile(
+            hands_seen=102, vpip_hands=17, bets_raises=26, calls=10,
+            revealed_hands_count=18, revealed_bluffs=0,
+        ),
+        "Jade": _profile(hands_seen=40, revealed_hands_count=9, vpip_hands=20, calls=8),
+    }
+    table = format_session_learning_table(profiles)
+    assert "Name" in table and "Meter" in table and "Tier" in table
+    assert "Archetype" in table and "Hands" in table and "Rev" in table
+    assert "Alexandra" in table and "Jade" in table
+    assert "100%" in table and "Locked" in table and "Solid" in table
+    assert "Calling Station" in table and "TAG" in table
+    assert "17%/2.6/0%" in table
 
 # ---------------------------------------------------------------------------
 # Showdown helper + PokerStars hand-history import
