@@ -91,6 +91,29 @@ _CODES = {
 _ACTION_COLORS = {"raise": "green", "call": "green", "check": "yellow", "fold": "red", "none": "dim"}
 
 
+def _big_blind_from(*sources: Any) -> float:
+    """Pick a positive big-blind value from decision/state mappings."""
+    for source in sources:
+        if isinstance(source, Mapping):
+            raw = source.get("big_blind")
+        else:
+            raw = getattr(source, "big_blind", None)
+        try:
+            value = float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and math.isfinite(value) and value > 0:
+            return value
+    return DEFAULT_BIG_BLIND
+
+
+def format_raise_size(amount: float, big_blind: float | None = None) -> str:
+    """Render a chip-denominated raise with its BB equivalent for logs."""
+    bb = _big_blind_from({"big_blind": big_blind})
+    chips = float(amount)
+    return f"{chips:.1f} chips ({chips / bb:.1f} bb)"
+
+
 class HudPrinter:
     """Crisp, colour-coded terminal HUD (colours auto-disabled on pipes)."""
 
@@ -167,7 +190,8 @@ class HudPrinter:
         board_txt = " ".join(state.board_cards) if state.board_cards else "—"
         action = str(decision.get("action") or ACTION_NONE)
         if action == "raise" and decision.get("amount") is not None:
-            action_txt = f"RAISE {float(decision['amount']):.1f}"
+            bb = _big_blind_from(decision, state)
+            action_txt = f"RAISE {format_raise_size(float(decision['amount']), bb)}"
         elif action == ACTION_NONE:
             action_txt = "NONE"
         else:
@@ -235,7 +259,10 @@ class HudPrinter:
     def acted(self, decision: Mapping[str, Any]) -> None:
         action = str(decision.get("action") or "")
         if action == "raise" and decision.get("amount") is not None:
-            txt = f"clicked RAISE {float(decision['amount']):.1f}"
+            txt = (
+                "clicked RAISE "
+                + format_raise_size(float(decision["amount"]), _big_blind_from(decision))
+            )
         else:
             txt = f"clicked {action.upper()}"
         self.emit(self.paint(f"[live] {txt} (turn {decision.get('fingerprint', '')})", "green", "bold"))
@@ -776,6 +803,77 @@ def _find_action_by_text(page: Any, action: str) -> Any | None:
     return _find_control_by_text(page, pattern, require_action_bar=True)
 
 
+def _read_input_value(locator: Any) -> str | None:
+    """Read an input's live value, supporting Playwright and test fakes."""
+    input_value_fn = getattr(locator, "input_value", None)
+    if callable(input_value_fn):
+        try:
+            value = input_value_fn()
+            return str(value) if value is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+    if hasattr(locator, "value"):
+        try:
+            value = getattr(locator, "value")
+            return str(value) if value is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _input_value_matches(locator: Any, expected_text: str) -> bool:
+    actual = _read_input_value(locator)
+    if actual is None:
+        return False
+    actual = actual.strip()
+    expected = expected_text.strip()
+    if actual == expected:
+        return True
+    try:
+        return abs(float(actual) - float(expected)) <= 1e-6
+    except (TypeError, ValueError):
+        return False
+
+
+def _clear_raise_input(input_loc: Any) -> bool:
+    """Fully clear a pre-filled raise input and verify it is empty."""
+    try:
+        input_loc.press("Control+A")
+        input_loc.press("Backspace")
+        if _read_input_value(input_loc) == "":
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    fill_fn = getattr(input_loc, "fill", None)
+    if callable(fill_fn):
+        try:
+            fill_fn("")
+            if _read_input_value(input_loc) == "":
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def _type_raise_amount(input_loc: Any, text: str) -> bool:
+    """Type the chip amount and verify the input holds exactly that value."""
+    try:
+        input_loc.type(text, delay=random.randint(35, 95))
+    except Exception:  # noqa: BLE001
+        pass
+    if _input_value_matches(input_loc, text):
+        return True
+    # Fallback: atomically replace the value (fixes bad appends/concatenation).
+    fill_fn = getattr(input_loc, "fill", None)
+    if callable(fill_fn):
+        try:
+            fill_fn(text)
+        except Exception:  # noqa: BLE001
+            return False
+        return _input_value_matches(input_loc, text)
+    return False
+
+
 def execute_action(
     page: Any,
     decision: Mapping[str, Any],
@@ -821,19 +919,21 @@ def execute_action(
                 raise_loc = _find_action_by_text(page, "raise")
             if raise_loc is None:
                 return False
-        # Focus + type the sizing like a human would.
+        # Focus, fully clear any prefilled value, then type the exact
+        # chip-denominated sizing and verify the field before submitting.
+        try:
+            amount_chips = float(amount)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(amount_chips) or amount_chips <= 0:
+            return False
         if not pointer.click(input_loc):
             return False
-        text = format_amount(float(amount))
-        try:
-            input_loc.press("Control+A")
-            input_loc.press("Backspace")
-            input_loc.type(text, delay=random.randint(35, 95))
-        except Exception:  # noqa: BLE001
-            try:
-                input_loc.fill(text)
-            except Exception:  # noqa: BLE001
-                return False
+        text = format_amount(amount_chips)
+        if not _clear_raise_input(input_loc):
+            return False
+        if not _type_raise_amount(input_loc, text):
+            return False
         if confirm_loc is not None:
             # Confirm button was already visible: click it now.
             return pointer.click(confirm_loc)

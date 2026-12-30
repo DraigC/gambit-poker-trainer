@@ -83,7 +83,7 @@ cd /home/draig/opencode-lab/poker-trainer
   never moves the mouse or clicks. One HUD line per distinct table state:
 
   ```
-  [FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Eq: 63.3% vs Req: 33.3% | Action: RAISE 55.0 (DRY-RUN)
+  [FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Eq: 63.3% vs Req: 33.3% | Action: RAISE 55.0 chips (27.5 bb) (DRY-RUN)
   ```
 
   followed by the archetype/tier/EV/verdict line, the playbook cell, and its
@@ -155,8 +155,9 @@ cd /home/draig/opencode-lab/poker-trainer
   `calling_station`), `--opponents N` (default `1`; used as fallback when no
   non-hero seats are parsed — live decisions dynamically count non-folded
   opponents clamped to `1..5`), `--big-blind N` (default `2.0` for Gambit
-  $1/$2 tables; used for `stack_bb`, `to_call_bb`, and the `>= 4 bb` /
-  `>= 12 bb` preflop raise-defense thresholds), `--poll-ms MS` (default
+  $1/$2 tables; used to convert chip amounts for `stack_bb`, `to_call_bb`,
+  raise sizing/shove bounds, and the `>= 4 bb` / `>= 12 bb` preflop
+  raise-defense thresholds), `--poll-ms MS` (default
   `800`, minimum `50`), `--url`, `--browser-path PATH` (override auto-detected
   Brave), `--auto-rebuy` (default) / `--no-auto-rebuy`, `--max-rebuys N`
   (default `10`; `0` = unlimited), `--auto-profile` (default) /
@@ -175,10 +176,16 @@ Built on `engine.equity.monte_carlo_equity(..., iterations=2500)` +
 `required_equity_pct` + `call_ev_bb` + `get_exploit(bot_type, street, tier)`:
 
 - **Value raise** (playbook line is a value bet/raise and a Raise button is
-  available) → `raise` sized by the midpoint of the playbook's `%` range
-  (fallback by sizing label), clamped to `[max(1.0, to_call), max(..., 1.5 × pot)]`
-  and to Hero's live stack; bets at ≥75% of the stack (or leaving 1–4 bb
-  behind) become a clean all-in shove.
+  available) → `raise` sized in table chips by the midpoint of the playbook's
+  `%` range (fallback by sizing label), clamped to
+  `[max(1 bb, to_call), max(..., 1.5 × pot)]` and to Hero's live stack; BB
+  constants are converted once with `1 bb = --big-blind` chips (typically
+  `2` chips on Gambit $1/$2 tables). Bets at ≥75% of the stack (or leaving
+  ≤4 bb behind) become a clean all-in shove. Raise logs show both units, e.g.
+  `Action: RAISE 7.0 chips (3.5 bb)` and
+  `[live] clicked RAISE 7.0 chips (3.5 bb)`. Before typing, the raise input is
+  fully cleared (Ctrl+A + Backspace, then `fill("")` fallback) and its value is
+  verified against the intended chip amount; a mismatch aborts before clicking.
 - **Leak guards:** preflop weak offsuit trash (`Q6o`, `T5o`, `J5o`, etc.)
   folds instead of open-limping; playable hands (`22+`, `A2s+`, `ATo+`,
   `KTs+`, `KJo+`, `QTs+`, `JTs`, `T9s`, `98s`, `87s`) never fold solely because

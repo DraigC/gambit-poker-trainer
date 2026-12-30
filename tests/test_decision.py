@@ -644,6 +644,36 @@ def test_deep_stack_tightens_one_pair_stack_off_thresholds() -> None:
     assert d["action"] != "raise"
 
 
+def test_clamp_raise_amount_converts_big_blind_once_to_chips() -> None:
+    # On a $1/$2 table a 1 bb min-raise is 2 chips, not 1 chip.
+    assert clamp_raise_amount(0.2, 100, 0, big_blind=2.0) == 2.0
+    # The 4 bb left-behind threshold is 8 chips (not 4 chips): 7 chips left
+    # behind shoves, 9 chips left behind keeps the raise.
+    assert clamp_raise_amount(22, 100, 0, hero_stack=30, big_blind=2.0) == 30.0
+    assert clamp_raise_amount(21, 100, 0, hero_stack=30, big_blind=2.0) == 21.0
+
+
+def test_preflop_open_raise_chip_units_at_two_chip_big_blind(monkeypatch) -> None:
+    # A 3.5 bb open-raise on a $1/$2 table is 7.0 chips; converting BB once
+    # must never yield 14.0 chips (double multiply) or 15 bb.
+    import bot.decision as decision_mod
+
+    monkeypatch.setattr(decision_mod, "PREFLOP_OPEN_RAISE_DEFAULT_BB", 3.5)
+    state = GameState(
+        hero_cards=["9h", "9d"], board_cards=[], pot=4.0, to_call=2.0,
+        available_buttons=list(ALL_BUTTONS), turn_indicator_active=True, is_hero_turn=True,
+        street="Preflop", fingerprint="open-raise-3.5bb", hero_stack=200.0, big_blind=2.0,
+    )
+    d = decide(
+        state, bot_type="calling_station", opponents=5, iterations=2500, rng=random.Random(7),
+    )
+    assert d["action"] == "raise", d
+    assert d["amount"] == pytest.approx(7.0)
+    assert d["amount_bb"] == pytest.approx(3.5)
+    assert d["amount"] != 14.0
+    assert any("open-raise sized to 7.0 chips (3.5 bb)" in n for n in d["notes"])
+
+
 def test_raise_sizes_clamp_to_hero_stack_and_shove_near_all_in() -> None:
     assert clamp_raise_amount(100, 100, 0, hero_stack=150) == 100.0
     assert clamp_raise_amount(120, 100, 0, hero_stack=150) == 150.0  # >=75% stack -> shove

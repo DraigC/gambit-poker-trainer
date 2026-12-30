@@ -634,7 +634,7 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
     hud = (
         f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Stack: 500 bb | SPR: 10.0 | "
         f"Eq: {exp['equity_pct']:.1f}% vs Req: {exp['required_equity_pct']:.1f}% | "
-        "Action: RAISE 55.0 (DRY-RUN)"
+        "Action: RAISE 55.0 chips (27.5 bb) (DRY-RUN)"
     )
     assert hud in out, out
     assert "vs Gambit Bot [" in out and ") · Strong · 55–74%" in out
@@ -870,8 +870,8 @@ def test_live_waits_clicks_once_and_never_double_clicks_same_fingerprint(mock_se
         bot.kill()
     assert rc == 0, out
     assert "Traceback" not in out
-    assert "Action: RAISE 55.0 (LIVE)" in out
-    assert out.count("[live] clicked RAISE 55.0") == 1
+    assert "Action: RAISE 55.0 chips (27.5 bb) (LIVE)" in out
+    assert out.count("[live] clicked RAISE 55.0 chips (27.5 bb)") == 1
     assert "[wait] holding turn " in out
     assert "interrupted; browser closed and profile saved cleanly" in out
 
@@ -922,8 +922,8 @@ def test_live_advances_flop_turn_river_fold_with_human_delay(mock_server: MockGa
 
     assert rc == 0, out
     assert "Traceback" not in out
-    assert "Action: RAISE 55.0 (LIVE)" in out
-    assert "Action: RAISE 152.1 (LIVE)" in out
+    assert "Action: RAISE 55.0 chips (27.5 bb) (LIVE)" in out
+    assert "Action: RAISE 152.1 chips (76.0 bb) (LIVE)" in out
     assert "Action: CHECK (LIVE)" in out
     assert "Action: FOLD (LIVE)" in out
     assert "[FLOP] Hero: Ah Kd | Board: Qs Jh 2c" in out
@@ -949,7 +949,7 @@ def test_live_raise_then_confirm_two_step_flow(mock_server: MockGambitServer, tm
     assert bot.proc.returncode == 0, out
     assert (a1["action"], a1["amount"]) == ("raise", 55.0)
     assert "Traceback" not in out
-    assert out.count("[live] clicked RAISE 55.0") == 1
+    assert out.count("[live] clicked RAISE 55.0 chips (27.5 bb)") == 1
     time.sleep(0.5)
     assert len(mock_server.snapshot_actions()) == 1
 
@@ -969,7 +969,7 @@ def test_live_mixed_card_notations_and_noisy_amount_labels(mock_server: MockGamb
     exp = expected_decision(["As", "Th"], ["Qs", "Jh", "2c"], 1250.5, 100, ["fold", "call", "raise"])
     assert exp["tier"] == "strong" and exp["action"] == "raise"
     assert exp["amount"] == round(1250.5 * 0.55, 1) == 687.8
-    assert f"Hero: As Th | Board: Qs Jh 2c | Stack: 500 bb | SPR: 0.8 | Eq: {exp['equity_pct']:.1f}% vs Req: 7.4% | Action: RAISE 687.8 (LIVE)" in out
+    assert f"Hero: As Th | Board: Qs Jh 2c | Stack: 500 bb | SPR: 0.8 | Eq: {exp['equity_pct']:.1f}% vs Req: 7.4% | Action: RAISE 687.8 chips (343.9 bb) (LIVE)" in out
     rec = parse_json_lines(out)[0]
     assert rec["state"]["hero_cards"] == ["As", "Th"]
     assert rec["state"]["board_cards"] == ["Qs", "Jh", "2c"]

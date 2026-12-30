@@ -22,6 +22,7 @@ from bot.autoplayer import (
     execute_action,
     execute_rebuy,
     format_amount,
+    format_raise_size,
     main,
 )
 from bot.decision import decide
@@ -74,6 +75,7 @@ class FakeLocator:
         self.scrolled = False
         self.waited: list[dict] = []
         self._on_press = on_press
+        self._selected_all = False
 
     def scroll_into_view_if_needed(self, timeout=None):
         self.scrolled = True
@@ -94,6 +96,11 @@ class FakeLocator:
         self.keys.append(key)
         if self._on_press:
             self._on_press(key)
+        if key.lower() in ("control+a", "meta+a"):
+            self._selected_all = True
+        elif key == "Backspace":
+            self.value = "" if self._selected_all else self.value[:-1]
+            self._selected_all = False
 
     def type(self, text, delay=None):
         self.typed.append(text)
@@ -185,6 +192,7 @@ def test_format_amount() -> None:
     assert format_amount(687.775) == "687.8"
     assert format_amount(0.5) == "0.5"
     assert format_amount(200) == "200"
+    assert format_raise_size(7.0, 2.0) == "7.0 chips (3.5 bb)"
 
 
 def _flop_state() -> GameState:
@@ -214,11 +222,11 @@ def test_hud_printer_dry_run_lines_are_exact() -> None:
     assert lines[0] == (
         f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Stack: — | SPR: — | "
         f"Eq: {dec['equity_pct']:.1f}% vs Req: {dec['required_equity_pct']:.1f}% | "
-        "Action: RAISE 55.0 (DRY-RUN)"
+        "Action: RAISE 55.0 chips (55.0 bb) (DRY-RUN)"
     )
     assert lines[0].startswith(
         "[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Stack: — | SPR: — | "
-        "Eq: 63.3% vs Req: 33.3% | Action: RAISE 55.0 (DRY-RUN)"
+        "Eq: 63.3% vs Req: 33.3% | Action: RAISE 55.0 chips (55.0 bb) (DRY-RUN)"
     )
     assert lines[1].strip() == f"vs Calling Station · Strong · 55–74% | EV +{dec['ev_bb']:.2f} bb | +EV Call"
     assert lines[2].strip() == "Playbook: Value Bet 50%–60% Pot [Medium, 55% pot; bluff: Zero]"
@@ -251,14 +259,14 @@ def test_hud_printer_colors_status_dedupe_and_json_line() -> None:
     printer.status("waiting for hero turn")
     printer.status("waiting for hero turn")  # deduped
     printer.warn("transient glitch")
-    printer.acted(make_decision("raise", 55.0) | {"fingerprint": "abc"})
+    printer.acted(make_decision("raise", 55.0) | {"fingerprint": "abc", "big_blind": 2.0})
     printer.click_failed("abc")
     printer.json_line({"a": 1})
     text = stream.getvalue()
     assert "\033[" in text and "\033[0m" in text
     assert text.count("waiting for hero turn") == 1
     assert "transient glitch" in text
-    assert "clicked RAISE 55.0 (turn abc)" in text
+    assert "clicked RAISE 55.0 chips (27.5 bb) (turn abc)" in text
     assert "could not be performed for turn abc" in text
     assert 'JSON {"a": 1}' in text
     printer.reset_status()
@@ -341,6 +349,67 @@ def test_execute_action_raise_types_amount_then_clicks_raise() -> None:
     assert len(page.mouse.clicks) == 2  # focus click on input + click on Raise
     assert confirm.waited and confirm.waited[0]["state"] == "visible"  # two-step probe ran
     assert raise_btn.scrolled is True
+
+
+def test_execute_action_raise_clears_prefilled_four_and_types_exact_chips() -> None:
+    amount = FakeLocator("amount", box=(0, 0, 90, 30))
+    amount.value = "4"  # pre-filled default raise size from the site
+    raise_btn = FakeLocator("raise", box=(100, 0, 90, 30))
+    confirm = FakeLocator("confirm", visible=False, box=(200, 0, 90, 30))
+    page = FakePage({"#amount": [amount], "#raise": [raise_btn], "#confirm": [confirm]})
+    pointer = HumanPointer(page, random.Random(3))
+    decision = make_decision("raise", 7.0) | {"big_blind": 2.0}  # 3.5 bb at $1/$2
+    assert execute_action(page, decision, SELECTORS, pointer) is True
+    assert amount.keys == ["Control+A", "Backspace"]
+    assert amount.typed == ["7"] and amount.value == "7"
+    assert amount.filled == []  # Ctrl+A + Backspace cleared it; no fallback needed
+    assert len(page.mouse.clicks) == 2
+    rx, ry = page.mouse.clicks[-1]
+    assert 100 <= rx <= 190 and 0 <= ry <= 30
+
+
+def test_execute_action_raise_falls_back_to_fill_when_press_does_not_clear() -> None:
+    class StickyInput(FakeLocator):
+        def press(self, key):
+            self.keys.append(key)  # site keeps the pre-filled value selected/appended
+
+    amount = StickyInput("amount", box=(0, 0, 90, 30))
+    amount.value = "4"
+    raise_btn = FakeLocator("raise", box=(100, 0, 90, 30))
+    confirm = FakeLocator("confirm", visible=False, box=(200, 0, 90, 30))
+    page = FakePage({"#amount": [amount], "#raise": [raise_btn], "#confirm": [confirm]})
+    pointer = HumanPointer(page, random.Random(3))
+    assert execute_action(page, make_decision("raise", 7.2) | {"big_blind": 2.0}, SELECTORS, pointer) is True
+    assert amount.filled == [""]  # fill("") wiped the stale "4" before typing
+    assert amount.typed == ["7.2"] and amount.value == "7.2"
+    assert len(page.mouse.clicks) == 2
+
+
+def test_execute_action_raise_aborts_when_input_does_not_match_chips() -> None:
+    class WrongValueInput(FakeLocator):
+        def press(self, key):
+            self.keys.append(key)
+            if key == "Backspace":
+                self.value = ""  # clear succeeds
+
+        def type(self, text, delay=None):
+            self.typed.append(text)
+            self.value = "14"  # buggy doubling must be detected before submitting
+
+        def fill(self, text):
+            self.filled.append(text)
+            self.value = "" if text == "" else "14"
+
+    amount = WrongValueInput("amount", box=(0, 0, 90, 30))
+    amount.value = "4"
+    raise_btn = FakeLocator("raise", box=(100, 0, 90, 30))
+    confirm = FakeLocator("confirm", visible=False, box=(200, 0, 90, 30))
+    page = FakePage({"#amount": [amount], "#raise": [raise_btn], "#confirm": [confirm]})
+    pointer = HumanPointer(page, random.Random(3))
+    assert execute_action(page, make_decision("raise", 7.0) | {"big_blind": 2.0}, SELECTORS, pointer) is False
+    assert amount.value == "14"
+    assert len(page.mouse.clicks) == 1  # focused input only; Raise/Confirm never clicked
+    assert confirm.waited == []
 
 
 def test_execute_action_raise_two_step_confirm_flow() -> None:

@@ -23,9 +23,11 @@ Mapping rules
   needed buttons are temporarily missing the bot returns ``"none"`` and waits
   for the next poll instead of folding a playable/+EV hand.
 * Raise size = midpoint of the playbook's pot-percentage range times the pot,
-  clamped to ``[max(1.0, to_call), max(that, 1.5 * pot)]`` and to the hero's
-  live stack, rounded to 0.1.  Raises at >= 75% of the stack are rounded up to
-  an all-in shove so the bot never leaves a few chips behind.
+  clamped to ``[max(1 bb, to_call), max(that, 1.5 * pot)]`` and to the hero's
+  live stack, rounded to 0.1 chip.  Raises at >= 75% of the stack (or leaving
+  <= 4 bb behind) are rounded up to an all-in shove.  ``decision["amount"]`` is
+  always in table chips; BB constants are converted once using
+  ``1 bb = big_blind`` chips (typically 2 chips on Gambit $1/$2 tables).
 
 Strategy leak guards
 --------------------
@@ -223,13 +225,31 @@ def sizing_fraction(exploit: Mapping[str, Any]) -> float:
     return round(max(0.0, fraction), 4)
 
 
+def _normalize_big_blind(big_blind: float | None) -> float:
+    """Return a valid positive big-blind chip value (1.0 fallback)."""
+    try:
+        bb = float(big_blind) if big_blind is not None else DEFAULT_BIG_BLIND_BB
+    except (TypeError, ValueError):
+        bb = DEFAULT_BIG_BLIND_BB
+    if not math.isfinite(bb) or bb <= 0:
+        bb = DEFAULT_BIG_BLIND_BB
+    return bb
+
+
 def clamp_raise_amount(
     raw_amount: float,
     pot: float,
     to_call: float,
     hero_stack: float | None = None,
+    big_blind: float = DEFAULT_BIG_BLIND_BB,
+    *,
+    max_pot_multiple: float | None = MAX_RAISE_POT_MULTIPLE,
 ) -> float:
-    """Clamp a raw raise size (bb) into legal/sane/stack-bounded bounds.
+    """Clamp a raw raise size in **chips** into legal/sane/stack bounds.
+
+    ``raw_amount``, ``pot``, ``to_call`` and ``hero_stack`` are all table
+    chips.  Big-blind constants are converted exactly once with
+    ``chips = bb * big_blind`` (never multiplied twice).
 
     When ``hero_stack`` is supplied the raise can never exceed the live stack,
     and an intended bet of at least 75% of the stack (or one that would leave
@@ -237,8 +257,13 @@ def clamp_raise_amount(
     """
     pot = max(0.0, float(pot))
     to_call = max(0.0, float(to_call))
-    low = max(MIN_RAISE_BB, to_call)
-    high = max(low, pot * MAX_RAISE_POT_MULTIPLE)
+    bb = _normalize_big_blind(big_blind)
+    min_raise_chips = MIN_RAISE_BB * bb
+    low = max(min_raise_chips, to_call)
+    if max_pot_multiple is None:
+        high = float("inf")
+    else:
+        high = max(low, pot * float(max_pot_multiple))
     stack = 0.0
     if hero_stack is not None:
         try:
@@ -248,6 +273,7 @@ def clamp_raise_amount(
         except (TypeError, ValueError):
             stack = 0.0
     raw = float(raw_amount)
+    left_behind_chips = MIN_LEFT_BEHIND_SHOVE_BB * bb
     if stack > 0:
         if stack <= low:
             return round(stack, 1)
@@ -255,7 +281,7 @@ def clamp_raise_amount(
             return round(stack, 1)
         high = min(high, stack)
         amount = min(high, max(low, raw))
-        if amount >= stack * SHOVE_STACK_FRACTION or (0.0 < stack - amount <= MIN_LEFT_BEHIND_SHOVE_BB):
+        if amount >= stack * SHOVE_STACK_FRACTION or (0.0 < stack - amount <= left_behind_chips):
             amount = stack
         return round(amount, 1)
     amount = min(high, max(low, raw))
@@ -267,12 +293,15 @@ def raise_amount(
     to_call: float,
     exploit: Mapping[str, Any],
     hero_stack: float | None = None,
+    big_blind: float = DEFAULT_BIG_BLIND_BB,
 ) -> tuple[float, float, bool]:
-    """Return ``(amount, fraction, was_clamped)`` for a raise intent."""
+    """Return ``(amount_chips, fraction, was_clamped)`` for a raise intent."""
     fraction = sizing_fraction(exploit)
     raw = max(0.0, float(pot)) * fraction
-    amount = clamp_raise_amount(raw, pot, to_call, hero_stack=hero_stack)
-    # Rounding to 0.1 bb is not "clamping"; only a bound being hit is.
+    amount = clamp_raise_amount(
+        raw, pot, to_call, hero_stack=hero_stack, big_blind=big_blind
+    )
+    # Rounding to 0.1 chip is not "clamping"; only a bound being hit is.
     was_clamped = abs(round(raw, 1) - amount) > 1e-9
     return amount, fraction, was_clamped
 
@@ -1066,7 +1095,7 @@ def decide(
         chosen = "call"
         notes.append("raise exceeds live stack -> call all-in")
 
-    # ---- raise sizing -----------------------------------------------------
+    # ---- raise sizing (all amounts in table chips) ------------------------
     amount: float | None = None
     fraction: float | None = None
     if chosen == "raise":
@@ -1075,32 +1104,47 @@ def decide(
             fraction = None
         elif preflop_open_raise_override:
             target_bb = PREFLOP_OPEN_RAISE_DEFAULT_BB
+            target_chips = target_bb * big_blind
             amount = clamp_raise_amount(
-                target_bb * big_blind,
+                target_chips,
                 pot,
                 to_call,
                 hero_stack=hero_stack if hero_stack > 0 else None,
+                big_blind=big_blind,
+                max_pot_multiple=None,
             )
             fraction = None
-            notes.append(f"open-raise sized to {amount / big_blind:.1f} bb")
+            notes.append(
+                f"open-raise sized to {amount:.1f} chips "
+                f"({amount / big_blind:.1f} bb)"
+            )
             if hero_stack > 0 and amount >= hero_stack - 1e-9:
-                notes.append(f"raise sized to all-in shove ({hero_stack:.1f} bb)")
+                notes.append(
+                    f"raise sized to all-in shove ({hero_stack:.1f} chips, "
+                    f"{hero_stack / big_blind:.1f} bb)"
+                )
         else:
             amount, fraction, was_clamped = raise_amount(
                 pot,
                 to_call,
                 exploit,
                 hero_stack=hero_stack if hero_stack > 0 else None,
+                big_blind=big_blind,
             )
             if was_clamped:
-                high_bound = max(max(MIN_RAISE_BB, to_call), pot * MAX_RAISE_POT_MULTIPLE)
+                min_bound = max(MIN_RAISE_BB * big_blind, to_call)
+                high_bound = max(min_bound, pot * MAX_RAISE_POT_MULTIPLE)
                 if hero_stack > 0:
-                    high_bound = max(min(hero_stack, high_bound), max(MIN_RAISE_BB, to_call))
+                    high_bound = max(min(hero_stack, high_bound), min_bound)
                 notes.append(
-                    f"raise size clamped into [{max(MIN_RAISE_BB, to_call):.1f}, {high_bound:.1f}] bb"
+                    f"raise size clamped into [{min_bound:.1f}, {high_bound:.1f}] chips "
+                    f"({min_bound / big_blind:.1f}-{high_bound / big_blind:.1f} bb)"
                 )
             if hero_stack > 0 and amount >= hero_stack - 1e-9:
-                notes.append(f"raise sized to all-in shove ({hero_stack:.1f} bb)")
+                notes.append(
+                    f"raise sized to all-in shove ({hero_stack:.1f} chips, "
+                    f"{hero_stack / big_blind:.1f} bb)"
+                )
 
     fingerprint = st["fingerprint"] or (
         f"{','.join(hero)}|{','.join(board)}|{pot:.2f}|{to_call:.2f}"
@@ -1108,6 +1152,7 @@ def decide(
     return {
         "action": chosen,
         "amount": amount,
+        "amount_bb": r2(amount / big_blind) if amount is not None else None,
         "intent": intent,
         "exploit_intent": exploit_intent,
         "equity_pct": equity,
