@@ -37,8 +37,13 @@ Strategy leak guards
 * Turn/river bets of >= 60% pot (or all-in) get a +12% polarized-range
   penalty so weak single-pair hands do not stack off.
 * Short stacks (<= 20 bb) use preflop push/fold and commit cleanly postflop
-  at SPR <= 2.0 with top pair or better.  Deep stacks (>= 80 bb) tighten
-  one-pair stack-off thresholds at SPR >= 5.0.
+  at SPR <= 2.0 with true two pair+/overpair or better.  Deep stacks (>= 80
+  bb) tighten one-pair stack-off thresholds at SPR >= 5.0.
+* Zero-punt guardrails: non-premium hands are locked to call/fold facing a
+  preflop 3-bet; paired-board/underpair "two pair" is not stack-off strong;
+  single pairs never re-raise tight flop/turn raises; one-pair and pure
+  high-card hands are capped against nit/trapper/tag; river 4-flush boards
+  cap non-flush hands at check/fold.
 """
 
 from __future__ import annotations
@@ -46,7 +51,8 @@ from __future__ import annotations
 import math
 import random
 import re
-from typing import Any, Mapping
+from itertools import combinations
+from typing import Any, Iterable, Mapping
 
 from bot.parser import DEFAULT_BIG_BLIND_BB, normalize_opponent_status
 from engine.equity import (
@@ -99,6 +105,16 @@ DEEP_STACK_BB = 80.0
 DEEP_SPR = 5.0
 DEEP_ONE_PAIR_REQUIRED_PENALTY = 8.0
 DEFAULT_ACTIVE_OPPONENTS_MAX = 5
+
+# Zero-punt / max-winrate guardrails.
+TIGHT_BOTS = frozenset({"nit", "trapper", "tag"})
+PREFLOP_4BET_PREMIUM = frozenset({"AA", "KK", "QQ", "AKs", "AKo"})
+PREFLOP_4BET_LAG_PREMIUM = "JJ"
+ONE_PAIR_STACK_OFF_MAX_TO_CALL_BB = 35.0
+ONE_PAIR_TOTAL_POT_COMMIT_MAX_BB = 40.0
+PURE_HIGH_CARD_TURN_RIVER_BET_POT_FRACTION = 0.40
+PURE_HIGH_CARD_TURN_RIVER_BET_MIN_BB = 10.0
+FOUR_FLUSH_RIVER_BET_POT_FRACTION = 0.30
 
 _RANKS = "23456789TJQKA"
 
@@ -418,6 +434,20 @@ def is_premium_preflop_hand(info: Mapping[str, Any]) -> bool:
     return bool(info.get("is_pair") or info.get("is_broadway") or info.get("is_suited_ace"))
 
 
+def is_preflop_4bet_lock_premium(info: Mapping[str, Any], bot_type: str = "") -> bool:
+    """True only for hands allowed to 4-bet a preflop 3-bet.
+
+    Premiums are AA/KK/QQ/AKs/AKo; JJ is allowed strictly versus ``lag``.
+    Everything else is locked to call/fold facing a 3-bet.
+    """
+    if not info.get("valid"):
+        return False
+    code = str(info.get("code") or "")
+    if code in PREFLOP_4BET_PREMIUM:
+        return True
+    return code == PREFLOP_4BET_LAG_PREMIUM and (bot_type or "").lower() == "lag"
+
+
 def is_short_stack_push_hand(info: Mapping[str, Any]) -> bool:
     """Strong hands shoved at <= 20 bb preflop (no min-raise/limp)."""
     if not info.get("valid"):
@@ -525,16 +555,159 @@ def _facing_all_in(st: Mapping[str, Any], to_call: float) -> bool:
     return False
 
 
-def _made_hand_features(hero: list[str], board: list[str]) -> dict[str, Any]:
+def _card_rank(card: str) -> str:
+    return card[0].upper() if isinstance(card, str) and len(card) >= 1 else ""
+
+
+def _card_suit(card: str) -> str:
+    return card[1].lower() if isinstance(card, str) and len(card) >= 2 else ""
+
+
+def _board_has_four_straight(board_ranks: Iterable[str]) -> bool:
+    """True when four distinct board ranks fit inside a 5-card straight."""
+    values = sorted({_rank_value(r) for r in board_ranks if _rank_value(r) >= 0})
+    if len(values) < 4:
+        return False
+    windows = [set(range(start, start + 5)) for start in range(0, 9)]
+    windows.append({12, 0, 1, 2, 3})  # A-2-3-4-5 wheel
+    for combo in combinations(values, 4):
+        combo_set = set(combo)
+        if any(combo_set <= window for window in windows):
+            return True
+    return False
+
+
+def _board_features(hero: list[str], board: list[str]) -> dict[str, Any]:
+    """Board texture facts used by the zero-punt hand-strength gates."""
+    hero_suits = [_card_suit(c) for c in hero]
+    board_suits = [_card_suit(c) for c in board]
+    suit_counts: dict[str, int] = {}
+    for suit in board_suits:
+        if suit:
+            suit_counts[suit] = suit_counts.get(suit, 0) + 1
+    max_suit_count = max(suit_counts.values(), default=0)
+    # Three or more of one suit on the board is treated as monotone/flushy.
+    monotone = len(board) >= 3 and max_suit_count >= 3
+    four_flush_suit = next(
+        (suit for suit, count in suit_counts.items() if count >= 4), ""
+    )
+    board_ranks = [_card_rank(c) for c in board]
+    four_straight = _board_has_four_straight(board_ranks)
+    return {
+        "monotone": monotone,
+        "four_straight": four_straight,
+        "four_flush_suit": four_flush_suit,
+        "hero_has_four_flush_suit": bool(
+            four_flush_suit and four_flush_suit in hero_suits
+        ),
+        "suit_counts": suit_counts,
+    }
+
+
+def _made_hand_features(
+    hero: list[str],
+    board: list[str],
+    board_features: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify Hero's made hand, with strict stack-off strength semantics.
+
+    A paired-board underpair / single-hole-card two pair (e.g. 77 on 9-4-J-4)
+    is NOT two-pair-plus or top-pair-plus: ``two_pair_plus`` requires a true
+    two pair using both hole cards, trips/straight/flush/full house/quads/SF,
+    or an AA/KK/QQ overpair on a non-monotone, non-4-straight board.
+    """
+    empty: dict[str, Any] = {
+        "valid": False,
+        "rank_class": None,
+        "is_one_pair": False,
+        "is_two_pair_plus": False,
+        "two_pair_plus": False,
+        "is_two_pair": False,
+        "is_top_pair_plus": False,
+        "top_pair_plus": False,
+        "is_top_pair": False,
+        "is_true_two_pair": False,
+        "is_overpair": False,
+        "is_pure_high_card": False,
+        "has_hole_pair": False,
+        "monotone_board": False,
+        "four_straight_board": False,
+        "four_flush_suit": "",
+        "hero_has_four_flush_suit": False,
+    }
     if len(board) < 3 or len(hero) != 2:
-        return {"valid": False, "rank_class": None, "is_one_pair": False, "is_top_pair_plus": False}
+        return empty
     verdict = evaluate_revealed_hand(hero, board)
     rank_class = verdict.get("rank_class")
+    if not verdict.get("valid") or rank_class is None:
+        return empty
+    features = dict(board_features) if board_features is not None else _board_features(hero, board)
+
+    hole_ranks = [_card_rank(c) for c in hero]
+    board_ranks = [_card_rank(c) for c in board]
+    board_vals = [_rank_value(r) for r in board_ranks if _rank_value(r) >= 0]
+    hole_vals = [_rank_value(r) for r in hole_ranks if _rank_value(r) >= 0]
+    top_board_val = max(board_vals) if board_vals else -1
+    is_pocket_pair = len(hole_ranks) == 2 and hole_ranks[0] == hole_ranks[1] and hole_ranks[0] != ""
+    has_hole_pair = bool(
+        is_pocket_pair or any(rank and rank in board_ranks for rank in hole_ranks)
+    )
+    # True two pair uses BOTH hole cards to pair two board ranks (not a
+    # pocket pair + board pair and not a single-hole-card pair on a paired board).
+    is_true_two_pair = bool(
+        rank_class == 7
+        and not is_pocket_pair
+        and hole_ranks[0]
+        and hole_ranks[1]
+        and hole_ranks[0] != hole_ranks[1]
+        and hole_ranks[0] in board_ranks
+        and hole_ranks[1] in board_ranks
+    )
+    is_overpair = bool(
+        is_pocket_pair
+        and hole_vals
+        and hole_vals[0] > top_board_val
+    )
+    overpair_premium = bool(
+        is_overpair
+        and hole_ranks[0] in ("A", "K", "Q")
+        and not features.get("monotone")
+        and not features.get("four_straight")
+    )
+    is_two_pair_plus = bool(
+        rank_class <= 6
+        or (rank_class == 7 and is_true_two_pair)
+        or overpair_premium
+    )
+    is_one_pair = bool(
+        rank_class == 8 or (rank_class == 7 and not is_true_two_pair)
+    )
+    is_top_pair = bool(
+        rank_class == 8
+        and not is_pocket_pair
+        and not is_overpair
+        and any(rank and _rank_value(rank) == top_board_val for rank in hole_ranks)
+    )
+    is_pure_high_card = bool(not has_hole_pair and rank_class >= 8)
     return {
-        "valid": bool(verdict.get("valid")),
-        "rank_class": rank_class,
-        "is_one_pair": bool(verdict.get("valid") and rank_class == 8),
-        "is_top_pair_plus": bool(verdict.get("valid") and verdict.get("is_strong")),
+        "valid": True,
+        "rank_class": int(rank_class),
+        "is_one_pair": is_one_pair,
+        "is_two_pair_plus": is_two_pair_plus,
+        "two_pair_plus": is_two_pair_plus,
+        "is_two_pair": is_true_two_pair,
+        # Stack-off strong flag: paired-board false two pair is NOT here.
+        "is_top_pair_plus": is_two_pair_plus,
+        "top_pair_plus": is_two_pair_plus,
+        "is_top_pair": is_top_pair,
+        "is_true_two_pair": is_true_two_pair,
+        "is_overpair": is_overpair,
+        "is_pure_high_card": is_pure_high_card,
+        "has_hole_pair": has_hole_pair,
+        "monotone_board": bool(features.get("monotone")),
+        "four_straight_board": bool(features.get("four_straight")),
+        "four_flush_suit": str(features.get("four_flush_suit") or ""),
+        "hero_has_four_flush_suit": bool(features.get("hero_has_four_flush_suit")),
     }
 
 
@@ -600,7 +773,8 @@ def decide(
     is_deep_stack = stack_bb >= DEEP_STACK_BB
     facing_all_in = _facing_all_in(st, to_call)
     hand_info = preflop_hand_info(hero)
-    made = _made_hand_features(hero, board)
+    board_features = _board_features(hero, board)
+    made = _made_hand_features(hero, board, board_features)
 
     # ---- strategy leak guards / required-equity penalties ----------------
     notes: list[str] = []
@@ -663,7 +837,9 @@ def decide(
             )
         if is_short_stack and spr <= SHORT_STACK_COMMIT_SPR and made["is_top_pair_plus"]:
             commit_allin = True
-            notes.append("short-stack postflop commit: SPR <= 2.0 with top pair+ -> commit cleanly")
+            notes.append(
+                "short-stack postflop commit: SPR <= 2.0 with two pair+/overpair -> commit cleanly"
+            )
 
     effective_required_raw = min(100.0, required_raw + required_penalty)
     required = r2(effective_required_raw)
@@ -703,10 +879,10 @@ def decide(
     elif commit_allin:
         if to_call >= hero_stack > 0 and "call" in buttons:
             intent = "call"
-            notes.append("short-stack commit: call all-in with top pair+")
+            notes.append("short-stack commit: call all-in with two pair+/overpair")
         else:
             intent = "raise"
-            notes.append("short-stack commit: shove all-in with top pair+")
+            notes.append("short-stack commit: shove all-in with two pair+/overpair")
     elif street == "Preflop" and preflop_unopened_or_limped:
         code = str(hand_info.get("code") or "playable")
         if is_open_raise_preflop_hand(hand_info):
@@ -758,6 +934,99 @@ def decide(
     ):
         intent = "call" if "call" in buttons else "check"
         notes.append("deep-stack one-pair pot control: do not raise/stack off at SPR >= 5.0")
+
+    # ---- zero-punt / max-winrate guardrails ------------------------------
+    tight_bot = bot_type in TIGHT_BOTS
+    facing_preflop_3bet = street == "Preflop" and to_call_bb >= PREFLOP_3BET_TO_CALL_BB
+    to_call_pct = (to_call / max(pot, 1e-9)) if to_call > 0 else 0.0
+    total_pot_commit_bb = ((pot + to_call) / big_blind) if big_blind > 0 else 0.0
+
+    # A. Preflop 4-bet lock: only true premiums may re-raise a 3-bet.
+    if facing_preflop_3bet and not is_preflop_4bet_lock_premium(hand_info, bot_type):
+        code = str(hand_info.get("code") or "non-premium")
+        had_raise_intent = intent == "raise"
+        if intent == "raise" or intent == "call":
+            if equity_raw >= effective_required_raw and "call" in buttons:
+                intent = "call"
+            else:
+                intent = "fold"
+        elif intent == "check":
+            intent = "fold"
+        if had_raise_intent or intent in ("call", "fold"):
+            lock_note = (
+                f"preflop 4-bet lock: non-premium {code} capped at call/fold vs 3-bet"
+            )
+            if lock_note not in notes:
+                notes.append(lock_note)
+
+    # C1. Tight-bot flop/turn raise respect: never re-raise with one pair.
+    if (
+        tight_bot
+        and street in ("Flop", "Turn")
+        and to_call > 0
+        and made["is_one_pair"]
+        and intent == "raise"
+    ):
+        if equity_raw >= effective_required_raw and "call" in buttons:
+            intent = "call"
+        else:
+            intent = "fold"
+        notes.append(
+            f"tight-bot one-pair raise cap: never re-raise {bot_type} flop/turn "
+            "raise with a single pair -> call/fold"
+        )
+
+    # C2. One-pair / pure high-card stack-off cap versus tight archetypes.
+    if tight_bot and to_call > 0 and not made["is_two_pair_plus"]:
+        if (
+            street in ("Turn", "River")
+            and made["is_pure_high_card"]
+            and (
+                to_call_pct >= PURE_HIGH_CARD_TURN_RIVER_BET_POT_FRACTION
+                or to_call_bb >= PURE_HIGH_CARD_TURN_RIVER_BET_MIN_BB
+            )
+        ):
+            intent = "fold"
+            notes.append(
+                f"pure high card turn/river stack-off cap vs {bot_type}: "
+                f"bet {to_call_pct:.0%} pot / {to_call_bb:.1f} bb -> fold"
+            )
+        elif to_call_bb > ONE_PAIR_STACK_OFF_MAX_TO_CALL_BB or (
+            street in ("Turn", "River")
+            and total_pot_commit_bb > ONE_PAIR_TOTAL_POT_COMMIT_MAX_BB
+        ):
+            intent = "fold"
+            hand_label = "one-pair" if made["is_one_pair"] else "non-strong"
+            notes.append(
+                f"one-pair stack-off cap vs {bot_type}: {hand_label} hand "
+                f"to_call {to_call_bb:.1f} bb / total pot commitment "
+                f"{total_pot_commit_bb:.1f} bb -> fold"
+            )
+
+    # C3. River 4-flush guard: non-flush hands check/fold versus >=30% pot bets.
+    if (
+        street == "River"
+        and made["four_flush_suit"]
+        and not made["hero_has_four_flush_suit"]
+    ):
+        if to_call > 0 and to_call_pct >= FOUR_FLUSH_RIVER_BET_POT_FRACTION:
+            intent = "fold"
+            notes.append(
+                "river 4-flush guard: board has four cards to a flush and Hero "
+                f"does not hold that suit; {to_call_pct:.0%} pot bet -> fold"
+            )
+        else:
+            if intent == "raise":
+                if to_call > 0 and equity_raw >= effective_required_raw and "call" in buttons:
+                    intent = "call"
+                elif to_call > 0:
+                    intent = "fold"
+                else:
+                    intent = "check"
+            notes.append(
+                "river 4-flush guard: board has four cards to a flush and Hero "
+                "does not hold that suit -> cap at check/fold"
+            )
 
     # ---- choose an available button --------------------------------------
     chosen: str | None = None

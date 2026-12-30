@@ -48,7 +48,8 @@ FLOP_NUTS = (["As", "Ks"], ["Qs", "Js", "2s"], 100, 50)     # flopped ace-high f
 TURN_FREE = (["Ah", "Kd"], ["Qs", "Jh", "2c", "9d"], 390, 0)  # ~50% -> medium
 RIVER_WEAK_FREE = (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 0)      # ~11% -> weak
 RIVER_WEAK_FACING = (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 300)  # -EV Fold
-RIVER_WEAK_SMALL_BET = (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 250, 20)  # ~11% vs 7.4% -> +EV Call
+# ~11% vs ~8.7% -> +EV Call; <10 bb and <40% pot so tight-bot stack-off caps allow it.
+RIVER_WEAK_SMALL_BET = (["7c", "2d"], ["As", "Ks", "Qh", "9d", "4c"], 20, 2)
 PREFLOP_AA = (["As", "Ad"], [], 30, 0)
 
 
@@ -347,11 +348,14 @@ def test_decide_is_deterministic_for_a_seed_and_accepts_dict_state() -> None:
 
 
 def test_bot_type_changes_the_playbook_and_action() -> None:
-    cs = decide_fixed(*FLOP, ALL_BUTTONS, bot="calling_station")
-    lag = decide_fixed(*FLOP, ALL_BUTTONS, bot="lag")
+    # Small flop bet (20 bb <= 35 bb) so the tight-bot stack-off cap does not
+    # turn the TAG value raise into a fold/call.
+    flop = (FLOP[0], FLOP[1], FLOP[2], 20)
+    cs = decide_fixed(*flop, ALL_BUTTONS, bot="calling_station")
+    lag = decide_fixed(*flop, ALL_BUTTONS, bot="lag")
     assert cs["action"] == "raise" and lag["action"] == "call"
     assert cs["exploit"] != lag["exploit"]
-    zig = decide_fixed(*FLOP, ALL_BUTTONS, bot="tag")
+    zig = decide_fixed(*flop, ALL_BUTTONS, bot="tag")
     assert zig["exploit"] == get_exploit("tag", "Flop", zig["equity_pct"]) and zig["tier"] == "strong"
     assert zig["exploit"]["action"] == "Value Bet 50%–65% Pot"
     assert zig["action"] == "raise" and zig["amount"] == 57.5  # 100 * 0.575
@@ -619,9 +623,9 @@ def test_short_stack_preflop_push_fold_and_postflop_commit() -> None:
     assert junk["action"] == "fold"
     assert any("short-stack preflop push/fold" in n for n in junk["notes"])
 
-    # SPR <= 2 postflop with top pair+: commit cleanly (all-in shove).
+    # SPR <= 2 postflop with true two pair+/overpair: commit cleanly (all-in shove).
     commit = decide(
-        _state_with_stack(["Qd", "7c"], ["Qs", "Jh", "2c"], 10, 0, ["check", "raise"], 20.0),
+        _state_with_stack(["Qd", "Jc"], ["Qs", "Jh", "2c"], 10, 0, ["check", "raise"], 20.0),
         bot_type="calling_station", iterations=2500, rng=random.Random(7),
     )
     assert commit["spr"] == 2.0
@@ -692,3 +696,102 @@ def test_qjs_plus_ev_preflop_does_not_fold_in_weak_bucket() -> None:
     assert d["action"] != "fold", (d["action"], d["notes"])
     assert d["action"] == "call" and d["intent"] == "call"
     assert any("+EV call" in n for n in d["notes"])
+
+
+# ---------------------------------------------------------------------------
+# Zero-punt / max-winrate guardrails (live bust-out hands)
+# ---------------------------------------------------------------------------
+
+def _tight_state(hero, board, pot, to_call, hero_stack=200.0, buttons=ALL_BUTTONS):
+    return _state_with_stack(hero, board, pot, to_call, list(buttons), hero_stack)
+
+
+def test_preflop_4bet_lock_nonpremium_77_vs_tag_three_bet_never_raises() -> None:
+    state = _tight_state(["7h", "7d"], [], 40.0, 12.0)
+    d = decide(
+        state, bot_type="tag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    assert d["to_call_bb"] == pytest.approx(12.0)
+    assert d["action"] != "raise", (d["action"], d["notes"])
+    assert d["action"] in ("call", "fold")
+    assert any(
+        "preflop 4-bet lock: non-premium 77 capped at call/fold vs 3-bet" in n
+        for n in d["notes"]
+    ), d["notes"]
+
+
+def test_preflop_4bet_lock_allows_premiums_and_jj_vs_lag() -> None:
+    aa = decide(
+        _tight_state(["As", "Ad"], [], 40.0, 12.0),
+        bot_type="tag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    assert aa["action"] == "raise", (aa["action"], aa["notes"])
+    # JJ is a premium strictly versus LAG, not versus TAG.
+    jj_lag = decide(
+        _tight_state(["Js", "Jd"], [], 40.0, 12.0),
+        bot_type="lag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    jj_tag = decide(
+        _tight_state(["Js", "Jd"], [], 40.0, 12.0),
+        bot_type="tag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    assert jj_lag["action"] in ("raise", "call") and jj_lag["action"] != "fold"
+    if jj_lag["action"] == "raise":
+        assert not any("preflop 4-bet lock" in n for n in jj_lag["notes"])
+    assert jj_tag["action"] != "raise", (jj_tag["action"], jj_tag["notes"])
+    assert any("preflop 4-bet lock" in n for n in jj_tag["notes"])
+
+
+def test_paired_board_underpair_77_not_two_pair_plus_and_folds_turn_shove() -> None:
+    from bot.decision import _made_hand_features
+
+    made = _made_hand_features(["7h", "7d"], ["9c", "4c", "Jd", "4s"])
+    assert made["is_two_pair_plus"] is False
+    assert made["is_top_pair_plus"] is False
+    state = _tight_state(["7h", "7d"], ["9c", "4c", "Jd", "4s"], 50.0, 100.0, hero_stack=100.0)
+    d = decide(
+        state, bot_type="tag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    assert d["action"] == "fold", (d["action"], d["notes"])
+    assert any("one-pair" in n or "stack-off" in n for n in d["notes"]), d["notes"]
+
+
+def test_tight_bot_flop_raise_one_pair_at_never_reraises() -> None:
+    state = _tight_state(["Ad", "Tc"], ["As", "Kd", "8c"], 50.0, 30.0)
+    d = decide(
+        state, bot_type="tag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    assert d["action"] != "raise", (d["action"], d["notes"])
+    assert d["action"] in ("call", "fold")
+    assert any("tight-bot one-pair raise cap" in n for n in d["notes"]), d["notes"]
+
+
+def test_pure_high_card_ajo_folds_to_large_tight_turn_barrel() -> None:
+    state = _tight_state(["Jd", "Ah"], ["7d", "8s", "4s", "4h"], 50.0, 30.0)
+    d = decide(
+        state, bot_type="tag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    assert d["action"] == "fold", (d["action"], d["notes"])
+    assert any("pure high card" in n for n in d["notes"]), d["notes"]
+
+
+def test_river_four_flush_board_t7_folds_to_bet() -> None:
+    state = _tight_state(["Tc", "7c"], ["Kd", "4d", "Td", "Ad", "9s"], 100.0, 40.0)
+    d = decide(
+        state, bot_type="tag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    assert d["action"] == "fold", (d["action"], d["notes"])
+    assert any("river 4-flush guard" in n for n in d["notes"]), d["notes"]
+
+
+def test_river_four_flush_board_checks_back_when_checked_to() -> None:
+    state = _tight_state(
+        ["Tc", "7c"], ["Kd", "4d", "Td", "Ad", "9s"], 100.0, 0.0,
+        buttons=["check", "call", "raise"],
+    )
+    d = decide(
+        state, bot_type="tag", opponents=1, iterations=4000, rng=random.Random(7),
+    )
+    assert d["action"] in ("check", "call"), (d["action"], d["notes"])
+    assert d["action"] != "raise"
+    assert any("river 4-flush guard" in n for n in d["notes"]), d["notes"]
