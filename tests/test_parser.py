@@ -493,9 +493,54 @@ def test_normalize_opponent_status_aliases_and_noise() -> None:
     assert normalize_opponent_status("ALL_IN") == "ALL-IN"
     assert normalize_opponent_status("Bet: 50") == "BET"
     assert normalize_opponent_status("FOLD Wendy 200") == "FOLD"
+    assert normalize_opponent_status("SPLIT") == "SPLIT"
+    assert normalize_opponent_status("split pot") == "SPLIT"
+    assert normalize_opponent_status("SPLIT POT 200") == "SPLIT"
     assert normalize_opponent_status("") == ""
     assert normalize_opponent_status(None) == ""
     assert normalize_opponent_status("thinking") == ""
+
+
+def test_split_badge_parsed_as_status_and_never_a_seat_name() -> None:
+    state = parse_game_state(_gambit_snapshot(opponents=[
+        {"seat_name": "Wendy", "status": "SPLIT POT", "card_infos": [_face_info("Qh"), _face_info("8d")]},
+        {"seat_name": "SPLIT", "status": "SPLIT"},
+        {"seat_name": "SPLIT POT", "status": "SPLIT"},
+    ]))
+    assert [(o.seat_name, o.status) for o in state.opponents] == [("Wendy", "SPLIT")]
+
+
+def test_rebuy_requires_visible_prompt_zero_stack_and_no_hero_turn() -> None:
+    # All-in mid-hand: zero stack but no rebuy modal visible -> never rebuy.
+    all_in = parse_game_state(_snapshot(
+        hero_stack=0,
+        turn_indicator={"found": True, "visible": True, "active": False, "text": "ALL-IN"},
+        buttons={},
+        visible_buttons=[],
+        rebuy_prompt_visible=False,
+        rebuy_available=True,  # stale/raw flag must not bypass the prompt check
+    ))
+    assert all_in.hero_stack == 0.0
+    assert all_in.is_hero_turn is False
+    assert all_in.rebuy_available is False
+
+    # Real bust: visible prompt + zero stack + no hero turn -> rebuy allowed.
+    busted = parse_game_state(_snapshot(
+        hero_stack=0,
+        turn_indicator={"found": True, "visible": True, "active": False, "text": "BUST"},
+        buttons={},
+        visible_buttons=[],
+        rebuy_prompt_visible=True,
+    ))
+    assert busted.rebuy_available is True
+
+    # Active hero turn suppresses rebuy even with prompt and zero stack.
+    active = parse_game_state(_snapshot(
+        hero_stack=0,
+        rebuy_prompt_visible=True,
+    ))
+    assert active.is_hero_turn is True
+    assert active.rebuy_available is False
 
 
 def test_parse_opponents_with_revealed_svg_cards_and_card_backs() -> None:

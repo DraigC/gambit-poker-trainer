@@ -89,7 +89,14 @@ _STATUS_ALIASES = {
     "WINNER": "WINNER",
     "WINNERS": "WINNER",
     "WON": "WINNER",
+    "SPLIT": "SPLIT",
+    "SPLITS": "SPLIT",
+    "SPLIT POT": "SPLIT",
+    "SPLIT-POT": "SPLIT",
 }
+# Seat statuses/badges that can leak from the DOM as pseudo seat names.  They
+# must never become persistent bot profiles (notably chopped-pot "SPLIT").
+_IGNORED_PROFILE_NAMES = frozenset({"split", "split pot", "split-pot"})
 AGGRESSIVE_STATUSES = frozenset({"BET", "RAISE", "ALL-IN"})
 VOLUNTARY_PREFLOP_STATUSES = frozenset({"CALL", "BET", "RAISE", "ALL-IN"})
 
@@ -104,6 +111,12 @@ def normalize_seat_name(name: Any) -> str:
         return ""
     collapsed = " ".join(name.strip().split())
     return collapsed.casefold()
+
+
+def _profile_key(name: Any) -> str:
+    """Profile key for a real bot name; empty for status badges like SPLIT."""
+    key = normalize_seat_name(name)
+    return "" if key in _IGNORED_PROFILE_NAMES else key
 
 
 def empty_profile() -> dict[str, int]:
@@ -139,7 +152,7 @@ def normalize_status(raw: Any) -> str:
     if text in _STATUS_ALIASES:
         return _STATUS_ALIASES[text]
     # Labels such as "FOLD 200", "CALL 50", "ALL-IN 1000" are common.
-    for needle in ("ALL-IN", "ALL IN", "ALLIN", "RAISE", "CALL", "CHECK", "BET", "FOLD"):
+    for needle in ("ALL-IN", "ALL IN", "ALLIN", "SPLIT POT", "SPLIT", "RAISE", "CALL", "CHECK", "BET", "FOLD"):
         start = 0
         while True:
             idx = text.find(needle, start)
@@ -468,6 +481,7 @@ class BotProfiler:
     def load(self) -> dict[str, dict[str, int]]:
         with self._lock:
             loaded: dict[str, dict[str, int]] = {}
+            removed_ignored = False
             try:
                 text = self.path.read_text(encoding="utf-8")
                 data = json.loads(text) if text.strip() else {}
@@ -479,7 +493,10 @@ class BotProfiler:
                 data = data["profiles"]
             if isinstance(data, Mapping):
                 for raw_name, raw_profile in data.items():
-                    key = normalize_seat_name(raw_name)
+                    if normalize_seat_name(raw_name) in _IGNORED_PROFILE_NAMES:
+                        removed_ignored = True
+                        continue
+                    key = _profile_key(raw_name)
                     if not key or not isinstance(raw_profile, Mapping):
                         continue
                     stats = _coerce_profile(raw_profile)
@@ -489,6 +506,9 @@ class BotProfiler:
                     else:
                         loaded[key] = stats
             self._profiles = loaded
+            # Prune stale pseudo-bot entries such as "split" from disk too.
+            if removed_ignored and self.auto_save:
+                self.save()
             return self.profiles
 
     def save(self) -> None:
@@ -524,7 +544,9 @@ class BotProfiler:
             return {name: dict(stats) for name, stats in self._profiles.items()}
 
     def get(self, seat_name: str) -> dict[str, int]:
-        key = normalize_seat_name(seat_name)
+        key = _profile_key(seat_name)
+        if not key:
+            return empty_profile()
         with self._lock:
             return dict(self._profiles.get(key, empty_profile()))
 
@@ -560,7 +582,7 @@ class BotProfiler:
         as a revealed trap.  ``revealed_bluff`` / ``revealed_trap`` can force
         the verdict explicitly for callers that already know it.
         """
-        key = normalize_seat_name(seat_name)
+        key = _profile_key(seat_name)
         if not key:
             return empty_profile()
         with self._lock:
@@ -613,7 +635,7 @@ class BotProfiler:
         call this on every cycle without inflating stats.  ``hands_seen`` is
         counted once per ``(seat_name, hand_id)``.
         """
-        key = normalize_seat_name(seat_name)
+        key = _profile_key(seat_name)
         if not key:
             return empty_profile()
         norm_status = normalize_status(status)
@@ -981,8 +1003,10 @@ def import_hand_history(
         board = hand["board"]
         revealed = hand["revealed"]
         for name in hand["bots"]:
-            key = normalize_seat_name(name)
-            if key and key not in display_names:
+            key = _profile_key(name)
+            if not key:
+                continue
+            if key not in display_names:
                 display_names[key] = name
             rec = hand["stats"].get(name) or {}
             prof.record_hand(

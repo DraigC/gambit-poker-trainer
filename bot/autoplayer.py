@@ -1000,6 +1000,11 @@ class AutoPlayer:
         """See Result -> wait for full reveal -> profile -> Next Hand."""
         hand_id = self._hand_id_for_state(state)
         live = bool(self.args.live)
+        # Once Next Hand has been clicked for this hand, never re-enter the
+        # 4.5s reveal wait on a transitioning frame that still shows the old
+        # showdown/Next Hand controls.  Wait for the hand id/table to advance.
+        if self._next_hand_guard.seen(hand_id):
+            return {"status": "post_hand_held", "hand_id": hand_id}
 
         # 1. After Hero folds, click "See Result" before waiting/Next Hand.
         if state.see_result_available and not self._see_result_guard.seen(hand_id):
@@ -1074,8 +1079,6 @@ class AutoPlayer:
 
         if not state.next_hand_available:
             return None
-        if self._next_hand_guard.seen(hand_id):
-            return {"status": "post_hand_held", "hand_id": hand_id}
 
         if not live:
             self.printer.showdown_next_hand_dry_run()

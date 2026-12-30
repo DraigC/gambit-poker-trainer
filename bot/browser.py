@@ -378,14 +378,15 @@ _EXTRACT_JS = r"""
       CHECK: "CHECK", CHECKS: "CHECK", CHECKED: "CHECK",
       CALL: "CALL", CALLS: "CALL", CALLED: "CALL",
       BET: "BET", BETS: "BET", RAISE: "RAISE", RAISES: "RAISE",
-      WINNER: "WINNER", WINNERS: "WINNER", WON: "WINNER"
+      WINNER: "WINNER", WINNERS: "WINNER", WON: "WINNER",
+      SPLIT: "SPLIT", SPLITS: "SPLIT", "SPLIT POT": "SPLIT", "SPLIT-POT": "SPLIT"
     };
     if (aliases[s]) return aliases[s];
-    const m = s.match(/^(FOLD|CHECK|CALL|BET|RAISE|WINNER|ALL[\s_-]?IN)(?:$|[^A-Z])/);
+    const m = s.match(/^(FOLD|CHECK|CALL|BET|RAISE|WINNER|SPLIT(?:\s+POT)?|ALL[\s_-]?IN)(?:$|[^A-Z])/);
     if (!m) return "";
     const token = m[1].replace(/[\s_]+/g, "-");
     if (token === "ALLIN" || token === "ALL-IN") return "ALL-IN";
-    return aliases[token] || "";
+    return aliases[token] || aliases[m[1]] || "";
   };
   const statusSelector = "[data-testid='seat-status'], [data-testid='player-status'], .seat-status, .player-status, .status, [data-status]";
   const nameSelector = "[data-testid='seat-name'], [data-testid='player-name'], .seat-name, .player-name, [data-player-name], [data-seat-name]";
@@ -402,7 +403,7 @@ _EXTRACT_JS = r"""
         if (!t || t.length < 2 || t.length > 40) continue;
         if (normalizeStatusLabel(t)) continue;
         if (stackLikeRe.test(t)) continue;
-        if (/^(action|hero|you|dealer|button|waiting|thinking|winner|all[\s_-]?in)$/i.test(t)) continue;
+        if (/^(action|hero|you|dealer|button|waiting|thinking|winner|split(?:\s+pot)?|all[\s_-]?in)$/i.test(t)) continue;
         if (/^[\d,.\s$€£+-]+$/.test(t)) continue;
         if (!/[a-z]/i.test(t)) continue;
         seatName = t;
@@ -653,7 +654,10 @@ _EXTRACT_JS = r"""
     // A permanent "Top Up" / "Add Chips" / "Rebuy" control must never look
     // like a bust prompt while Hero still has chips; only a confirmed 0 stack
     // away from an active turn can trigger auto-rebuy.
-    out.rebuy_available = !!(stackBusted && !turnActive);
+    // Never arm auto-rebuy from a zero stack alone (e.g. Hero all-in while
+    // the board is still running out): a visible rebuy prompt/modal is
+    // required as well as a busted stack and no active hero turn.
+    out.rebuy_available = !!(promptVisible && stackBusted && !turnActive);
 
     // -- non-hero seats + revealed face-up cards ---------------------------
     out.opponents = collectOpponents(sel.opponent_seats);

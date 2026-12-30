@@ -141,7 +141,8 @@ def test_rebuy_modal_detection_selectors_and_turn_guard(mock_server: MockGambitS
         rebuild_loc = page.locator(selectors["btn_rebuy"])
         assert any(rebuild_loc.nth(i).is_visible() for i in range(rebuild_loc.count()))
 
-        # Hero stack 0 without a modal still counts as busted when not acting.
+        # Hero stack 0 with NO visible rebuy prompt must not arm auto-rebuy
+        # (e.g. Hero is all-in mid-hand while the board runs out).
         page.evaluate(
             """() => window.__mock.set({
                 hero: [], board: [], pot: 0, toCall: 0, turn: false,
@@ -149,7 +150,9 @@ def test_rebuy_modal_detection_selectors_and_turn_guard(mock_server: MockGambitS
                 buttons: {fold: false, check: false, call: false, raise: false}
             })"""
         )
-        assert browser_mod.extract_snapshot(page, selectors)["rebuy_available"] is True
+        snap_no_prompt = browser_mod.extract_snapshot(page, selectors)
+        assert snap_no_prompt["rebuy_available"] is False
+        assert parse_game_state(snap_no_prompt).rebuy_available is False
 
         # An active hand turn suppresses rebuy detection even if a prompt/0 stack exists.
         page.evaluate(
@@ -508,6 +511,37 @@ def test_browser_extracts_opponent_seats_and_revealed_svg_cards() -> None:
             ("Wendy", "RAISE", ["Qh", "8d"]),
             ("Bobby", "FOLD", []),
         ]
+        browser.close()
+
+
+def test_split_pot_badge_is_seat_status_not_bot_name() -> None:
+    html = """<!doctype html><html><body>
+    <div data-testid="hero-seat-block">
+      <div><div>ACTION</div></div>
+      <div data-testid="seat-stack">198</div>
+    </div>
+    <div class="seat" id="opp-wendy">
+      <span class="seat-name">Wendy</span>
+      <span class="seat-status">SPLIT POT</span>
+      <div data-testid="seat-stack">200</div>
+    </div>
+    <div class="seat" id="opp-bobby">
+      <div data-testid="seat-stack">150</div>
+      <div>Bobby</div>
+      <div>SPLIT</div>
+    </div>
+    </body></html>"""
+    selectors = browser_mod.load_selectors()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1000, "height": 800})
+        page.set_content(html, wait_until="domcontentloaded")
+        state = parse_game_state(browser_mod.extract_snapshot(page, selectors))
+        assert [(o.seat_name, o.status) for o in state.opponents] == [
+            ("Wendy", "SPLIT"),
+            ("Bobby", "SPLIT"),
+        ]
+        assert all(o.seat_name.upper() != "SPLIT" for o in state.opponents)
         browser.close()
 
 

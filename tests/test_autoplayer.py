@@ -512,7 +512,11 @@ def test_autoplayer_poll_interval_is_clamped_and_signals_restore() -> None:
 def _rebuy_player(args_list: list[str], stream: io.StringIO, monkeypatch) -> tuple[AutoPlayer, FakePage, FakeLocator]:
     monkeypatch.setattr(
         autoplayer_mod.browser_mod, "extract_snapshot",
-        lambda page, sel: {"rebuy_available": True, "hero_stack": 0},
+        lambda page, sel: {
+            "rebuy_available": True, "rebuy_prompt_visible": True,
+            "rebuy": {"found": True, "visible": True, "enabled": True, "text": "Rebuy"},
+            "hero_stack": 0,
+        },
     )
     args = build_parser().parse_args(args_list)
     player = AutoPlayer(args, selectors=REBUY_SELECTORS, printer=HudPrinter(color=False, stream=stream))
@@ -586,6 +590,36 @@ def test_autoplayer_rebuy_no_auto_rebuy_disables_clicks(monkeypatch) -> None:
     assert result["status"] == "rebuy_disabled"
     assert player.rebuy_count == 0 and page.mouse.clicks == []
     assert "auto-rebuy disabled (--no-auto-rebuy)" in stream.getvalue()
+
+
+def test_autoplayer_zero_stack_without_rebuy_prompt_never_triggers_rebuy(tmp_path, monkeypatch) -> None:
+    # Hero all-in mid-hand: stack 0, no visible rebuy modal, no action buttons.
+    snap = {
+        "hero_card_infos": [{"attrs": {"data-card": "Ah"}}, {"attrs": {"data-card": "Kd"}}],
+        "board_card_infos": [{"attrs": {"data-card": "Qs"}}, {"attrs": {"data-card": "Jh"}},
+                             {"attrs": {"data-card": "2c"}}],
+        "pot_text": "Pot: 200 BB", "pot_attr": "200",
+        "to_call_text": "To call: 0 BB", "to_call_attr": "0",
+        "turn_indicator": {"found": True, "visible": True, "active": False, "text": "ALL-IN"},
+        "buttons": {a: {"found": False, "visible": False, "enabled": False, "text": ""}
+                    for a in ("fold", "check", "call", "raise")},
+        "visible_buttons": [],
+        "hero_stack": 0,
+        "rebuy_available": True,
+        "rebuy_prompt_visible": False,
+    }
+    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", lambda page, sel: snap)
+    stream = io.StringIO()
+    args = build_parser().parse_args(["--live", "--profiles-path", str(tmp_path / "profiles.json")])
+    player = AutoPlayer(args, selectors=REBUY_SELECTORS, printer=HudPrinter(color=False, stream=stream))
+    rebuy = FakeLocator("rebuy", box=(10, 20, 100, 40))
+    page = FakePage({"#rebuy": [rebuy]})
+    player.page = page
+    player.pointer = HumanPointer(page, random.Random(1))
+    result = player._cycle()
+    assert result["status"] != "rebuy_acted" and player.rebuy_count == 0
+    assert page.mouse.clicks == []
+    assert "[REBUY]" not in stream.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -923,6 +957,47 @@ def test_autoplayer_showdown_logs_all_hands_and_clicks_next_hand(tmp_path, monke
     result2 = player._cycle()
     assert result2["status"] == "post_hand_held"
     assert stream.getvalue().count("[SHOWDOWN] Revealed hands:") == 1
+    assert len(player.page.mouse.clicks) == 1
+
+
+def test_autoplayer_next_hand_transition_skips_redundant_reveal_wait(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    stream = io.StringIO()
+    monkeypatch.setattr(autoplayer_mod, "REVEAL_WAIT_TIMEOUT_S", 0.2)
+    base = _showdown_snapshot()
+    # Transitioning frame after clicking Next Hand: same hand id / heroes and
+    # board, but opponent hole cards have temporarily disappeared.
+    transition = _showdown_snapshot()
+    for seat in transition["opponents"]:
+        seat["card_infos"] = []
+    frame = {"snap": base}
+    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", lambda page, sel: frame["snap"])
+    args = build_parser().parse_args(["--live", "--profiles-path", str(path), "--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    next_btn = FakeLocator("next-hand", box=(10, 20, 100, 40))
+    player.page = FakePage({"#next-hand": [next_btn]})
+    player.pointer = HumanPointer(player.page, random.Random(1))
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds):
+        sleeps.append(float(seconds))
+        return True
+
+    player._sleep = fake_sleep  # type: ignore[method-assign]
+    first = player._cycle()
+    assert first["status"] == "next_hand_acted"
+    sleep_count_after_click = len(sleeps)
+
+    frame["snap"] = transition
+    second = player._cycle()
+    assert second["status"] == "post_hand_held"
+    # No new reveal-wait sleeps or timeout log on the transitioning frame.
+    assert len(sleeps) == sleep_count_after_click
+    assert "showdown reveal wait timed out" not in stream.getvalue()
     assert len(player.page.mouse.clicks) == 1
 
 

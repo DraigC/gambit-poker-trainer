@@ -128,6 +128,28 @@ def test_profiler_tolerates_corrupt_file_and_env_override(tmp_path: Path, monkey
     assert loaded.get("bad")["hands_seen"] == 0
 
 
+def test_profiler_prunes_and_ignores_split_pseudo_profile(tmp_path: Path) -> None:
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps({
+        "split": {"hands_seen": 7, "calls": 2},
+        "SPLIT POT": {"hands_seen": 3},
+        "Wendy": {"hands_seen": 4},
+    }), encoding="utf-8")
+    profiler = BotProfiler(path)
+    assert "split" not in profiler.profiles and "split pot" not in profiler.profiles
+    assert profiler.profiles == {"wendy": empty_profile() | {"hands_seen": 4}}
+    assert profiler.get("SPLIT") == empty_profile()
+    # Stale "split" entries are removed from disk on normalization.
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    assert "split" not in on_disk and "split pot" not in on_disk
+    assert on_disk["wendy"]["hands_seen"] == 4
+    # Recording/observing SPLIT never creates a profile.
+    assert profiler.record_hand("SPLIT", vpip=True) == empty_profile()
+    assert profiler.observe("split pot", "SPLIT", hand_id="h1") == empty_profile()
+    profiler.save()
+    assert "split" not in json.loads(path.read_text(encoding="utf-8"))
+
+
 # ---------------------------------------------------------------------------
 # Classification thresholds + min_hands fallback
 # ---------------------------------------------------------------------------

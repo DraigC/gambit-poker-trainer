@@ -427,7 +427,7 @@ def turn_fingerprint(
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
-OPPONENT_STATUSES = ("FOLD", "CHECK", "CALL", "BET", "RAISE", "ALL-IN", "WINNER")
+OPPONENT_STATUSES = ("FOLD", "CHECK", "CALL", "BET", "RAISE", "ALL-IN", "WINNER", "SPLIT")
 _STATUS_ALIASES: dict[str, str] = {
     "FOLD": "FOLD", "FOLDS": "FOLD", "FOLDED": "FOLD",
     "CHECK": "CHECK", "CHECKS": "CHECK", "CHECKED": "CHECK",
@@ -435,6 +435,7 @@ _STATUS_ALIASES: dict[str, str] = {
     "BET": "BET", "BETS": "BET",
     "RAISE": "RAISE", "RAISES": "RAISE",
     "WINNER": "WINNER", "WINNERS": "WINNER", "WON": "WINNER",
+    "SPLIT": "SPLIT", "SPLITS": "SPLIT", "SPLIT POT": "SPLIT", "SPLIT-POT": "SPLIT",
     "ALL-IN": "ALL-IN", "ALL IN": "ALL-IN", "ALLIN": "ALL-IN", "ALL_IN": "ALL-IN",
 }
 
@@ -448,7 +449,7 @@ def normalize_opponent_status(raw: Any) -> str:
         return ""
     if text in _STATUS_ALIASES:
         return _STATUS_ALIASES[text]
-    for needle in ("ALL-IN", "ALL IN", "ALLIN", "WINNER", "RAISE", "CALL", "CHECK", "BET", "FOLD"):
+    for needle in ("ALL-IN", "ALL IN", "ALLIN", "WINNER", "SPLIT POT", "SPLIT", "RAISE", "CALL", "CHECK", "BET", "FOLD"):
         start = 0
         while True:
             idx = text.find(needle, start)
@@ -500,6 +501,9 @@ def parse_opponents(snapshot: Mapping[str, Any] | None) -> list[OpponentSeat]:
             continue
         seat_name = _as_text(item.get("seat_name") or item.get("name") or "").strip()
         if not seat_name or seat_name.strip().lower() in ("hero", "you"):
+            continue
+        # A "SPLIT"/"SPLIT POT" pot badge is a seat status, never a bot name.
+        if normalize_opponent_status(seat_name) == "SPLIT":
             continue
         status = normalize_opponent_status(item.get("status") or item.get("raw_status") or "")
         raw_cards: Any = None
@@ -836,13 +840,11 @@ def parse_game_state(
     if isinstance(raw_rebuy, Mapping) and _button_available(raw_rebuy):
         rebuy_prompt_visible = True
     # Never treat a permanent Top Up / Add Chips / Rebuy control as a bust
-    # prompt while Hero still has chips; require a known stack <= 0 and no turn.
+    # prompt while Hero still has chips, and never trigger rebuy from a zero
+    # stack alone (e.g. Hero all-in mid-hand while the board runs out).
+    # Require a visible rebuy prompt/modal AND a known busted stack AND no turn.
     stack_busted = hero_stack_known and hero_stack <= 0.0
-    rebuy_available = bool(
-        stack_busted
-        and not is_hero_turn
-        and (bool(snap.get("rebuy_available")) or rebuy_prompt_visible)
-    )
+    rebuy_available = bool(rebuy_prompt_visible and stack_busted and not is_hero_turn)
 
     # -- post-hand / showdown controls + revealed cards -------------------
     opponents = parse_opponents(snap)
