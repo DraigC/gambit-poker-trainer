@@ -247,6 +247,7 @@ def test_gambit_captured_dom_selectors_extraction_and_raise_action() -> None:
         snap = browser_mod.extract_snapshot(page, selectors)
         state = parse_game_state(snap)
         assert state.hero_cards == ["8d", "9d"]
+        assert state.hero_stack == 198.0
         assert state.board_cards == ["Qh", "6d", "5s"]
         assert state.pot == 5.0 and snap["pot_attr"] == "5" and snap["pot_text"] == "5"
         assert state.to_call == 0.0
@@ -395,7 +396,8 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
     assert exp["exploit"]["action"] == "Value Bet 50%–60% Pot"
 
     hud = (
-        f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Eq: {exp['equity_pct']:.1f}% vs Req: {exp['required_equity_pct']:.1f}% | "
+        f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Stack: 1000 bb | SPR: 10.0 | "
+        f"Eq: {exp['equity_pct']:.1f}% vs Req: {exp['required_equity_pct']:.1f}% | "
         "Action: RAISE 55.0 (DRY-RUN)"
     )
     assert hud in out, out
@@ -414,6 +416,7 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
     assert dec["iterations"] == 2500
     assert st == {
         "hero_cards": ["Ah", "Kd"], "board_cards": ["Qs", "Jh", "2c"], "pot": 100.0, "to_call": 50.0,
+        "hero_stack": 1000.0,
         "available_buttons": ["fold", "call", "raise"], "turn_indicator_active": True, "is_hero_turn": True,
         "street": "Flop", "fingerprint": exp["fingerprint"], "issues": [], "valid": True,
     }
@@ -613,8 +616,8 @@ def test_live_advances_flop_turn_river_fold_with_human_delay(mock_server: MockGa
     assert "Action: CHECK (LIVE)" in out
     assert "Action: FOLD (LIVE)" in out
     assert "[FLOP] Hero: Ah Kd | Board: Qs Jh 2c" in out
-    assert "[TURN] Hero: Ah Kd | Board: Qs Jh 2c 9d | Eq: " in out
-    assert "[RIVER] Hero: 7c 2d | Board: As Ks Qh 9d 4c | Eq: " in out
+    assert "[TURN] Hero: Ah Kd | Board: Qs Jh 2c 9d | Stack: 1000 bb | SPR: 2.6 | Eq: " in out
+    assert "[RIVER] Hero: 7c 2d | Board: As Ks Qh 9d 4c | Stack: 1000 bb | SPR: 4.0 | Eq: " in out
     assert out.count("[live] clicked") == 4
     # calling_station never bluffs; the river check carries the free-check note
     assert "free check kept (never fold when check is free)" in out
@@ -655,7 +658,7 @@ def test_live_mixed_card_notations_and_noisy_amount_labels(mock_server: MockGamb
     exp = expected_decision(["As", "Th"], ["Qs", "Jh", "2c"], 1250.5, 100, ["fold", "call", "raise"])
     assert exp["tier"] == "strong" and exp["action"] == "raise"
     assert exp["amount"] == round(1250.5 * 0.55, 1) == 687.8
-    assert f"Hero: As Th | Board: Qs Jh 2c | Eq: {exp['equity_pct']:.1f}% vs Req: 7.4% | Action: RAISE 687.8 (LIVE)" in out
+    assert f"Hero: As Th | Board: Qs Jh 2c | Stack: 1000 bb | SPR: 0.8 | Eq: {exp['equity_pct']:.1f}% vs Req: 7.4% | Action: RAISE 687.8 (LIVE)" in out
     rec = parse_json_lines(out)[0]
     assert rec["state"]["hero_cards"] == ["As", "Th"]
     assert rec["state"]["board_cards"] == ["Qs", "Jh", "2c"]

@@ -15,6 +15,7 @@ Tracked counters (per bot)
 ``folds_to_bet``          folds while facing a bet (or after betting)
 ``revealed_bluffs``       weak revealed hands shown after aggression
 ``revealed_traps``        strong revealed hands shown after passive play
+``revealed_values``       strong revealed hands shown after aggression
 ``revealed_hands_count``  hands where cards were actually shown face-up
 
 ``classify_bot(profile, default_bot_type, min_hands=10)`` returns the learned
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 from pathlib import Path
@@ -48,6 +50,7 @@ PROFILE_FIELDS: tuple[str, ...] = (
     "folds_to_bet",
     "revealed_bluffs",
     "revealed_traps",
+    "revealed_values",
     "revealed_hands_count",
 )
 
@@ -266,6 +269,7 @@ def profile_summary(profile: Mapping[str, Any] | None) -> dict[str, Any]:
         af = float(p["bets_raises"])
     bluff_pct = (100.0 * p["revealed_bluffs"] / revealed) if revealed else 0.0
     trap_pct = (100.0 * p["revealed_traps"] / revealed) if revealed else 0.0
+    value_pct = (100.0 * p["revealed_values"] / revealed) if revealed else 0.0
     return {
         "hands_seen": hands,
         "vpip_hands": p["vpip_hands"],
@@ -276,12 +280,15 @@ def profile_summary(profile: Mapping[str, Any] | None) -> dict[str, Any]:
         "revealed_hands_count": revealed,
         "revealed_bluffs": p["revealed_bluffs"],
         "revealed_traps": p["revealed_traps"],
+        "revealed_values": p["revealed_values"],
         "vpip_pct": vpip_pct,
         "af": af,
         "bluff_pct": bluff_pct,
         "trap_pct": trap_pct,
+        "value_pct": value_pct,
         "bluff_rate": bluff_pct / 100.0,
         "trap_rate": trap_pct / 100.0,
+        "value_rate": value_pct / 100.0,
     }
 
 
@@ -497,6 +504,8 @@ class BotProfiler:
                         profile["revealed_bluffs"] += 1
                     elif verdict["is_strong"] and not was_aggressive:
                         profile["revealed_traps"] += 1
+                    elif verdict["is_strong"] and was_aggressive:
+                        profile["revealed_values"] += 1
             self._maybe_save(save)
             return dict(profile)
 
@@ -581,9 +590,40 @@ class BotProfiler:
                     profile["revealed_bluffs"] += 1
                 elif verdict["is_strong"] and not acc["aggressive"]:
                     profile["revealed_traps"] += 1
+                elif verdict["is_strong"] and acc["aggressive"]:
+                    profile["revealed_values"] += 1
 
             self._maybe_save(save)
             return dict(profile)
+
+    def observe_showdown(
+        self,
+        seat_name: str,
+        revealed_cards: Iterable[Any] | None,
+        board_cards: Iterable[Any] | None,
+        seat_action: Any = None,
+        *,
+        hand_id: Any = None,
+        street: str = "River",
+        facing_bet: bool = False,
+        save: bool = True,
+    ) -> dict[str, int]:
+        """Record a showdown reveal using ``(seat, cards, board, action)``.
+
+        Even when Hero is not acting (or already folded) the auto-player keeps
+        polling the table and feeds any face-up opponent SVG cards through this
+        helper so the persistent bluff / trap / value profile keeps learning.
+        """
+        return self.observe(
+            seat_name,
+            seat_action,
+            hand_id=hand_id,
+            street=street,
+            facing_bet=facing_bet,
+            revealed_cards=revealed_cards,
+            board_cards=board_cards,
+            save=save,
+        )
 
     # Friendly alias used by callers/tests that think in terms of actions.
     def record_action(self, seat_name: str, status: Any = None, **kwargs: Any) -> dict[str, int]:
@@ -604,3 +644,336 @@ class BotProfiler:
     def is_learned(self, seat_name: str, min_hands: int = DEFAULT_MIN_HANDS) -> bool:
         profile = self.get(seat_name)
         return profile["hands_seen"] >= max(0, int(min_hands))
+
+
+# ---------------------------------------------------------------------------
+# PokerStars / Gambit hand-history import
+# ---------------------------------------------------------------------------
+
+_SEAT_RE = re.compile(r"^Seat\s+\d+:\s+(.*?)\s+\([^)]*\bin chips\)\s*$", re.I)
+_DEALT_RE = re.compile(r"^Dealt to\s+(.*?)\s+\[([^\]]+)\]\s*$")
+_POST_RE = re.compile(r"^(.+?):\s+posts\s+(small blind|big blind|dead blind|ante)\s+([\d.]+)", re.I)
+_ACTION_LINE_RE = re.compile(r"^([^:]+):\s+(.+)$")
+_SHOW_RE = re.compile(r"\bshows\s+\[([^\]]+)\]", re.I)
+_SUMMARY_SHOW_RE = re.compile(r"^Seat\s+\d+:\s+(.+?)\s+(?:\([^)]*\)\s+)?showed\s+\[([^\]]+)\]", re.I)
+_BOARD_RE = re.compile(r"^Board\s+\[([^\]]+)\]", re.I)
+_CARD_TOKEN_RE = re.compile(r"(?:10|[2-9tjqka])[shdc]", re.I)
+
+
+def _cards_from_bracket(text: str) -> list[str]:
+    cards: list[str] = []
+    for token in _CARD_TOKEN_RE.findall(text or ""):
+        card = _normalize_card_code(token)
+        if card and card not in cards:
+            cards.append(card)
+    return cards
+
+
+def _street_from_header(line: str) -> str | None:
+    upper = line.upper()
+    if upper.startswith("*** HOLE CARDS ***"):
+        return "Preflop"
+    if upper.startswith("*** FLOP ***"):
+        return "Flop"
+    if upper.startswith("*** TURN ***"):
+        return "Turn"
+    if upper.startswith("*** RIVER ***"):
+        return "River"
+    return None
+
+
+def parse_hand_history(text: str) -> list[dict[str, Any]]:
+    """Parse PokerStars-format Gambit hand histories into per-hand records.
+
+    Each returned record has ``hero``, ``seats`` (display names), ``board``,
+    ``revealed`` (name -> cards) and ``stats`` (per-seat counter dict with
+    ``vpip``, ``pfr``, ``aggressive``, ``bets_raises``, ``calls`` and
+    ``folds_to_bet``).  Malformed lines are ignored; never raises on text.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    chunks = re.split(r"(?=^PokerStars Hand #)", text, flags=re.M)
+    hands: list[dict[str, Any]] = []
+    for chunk in chunks:
+        if "PokerStars Hand #" not in chunk:
+            continue
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        seats: list[str] = []
+        hero = ""
+        revealed: dict[str, list[str]] = {}
+        stats: dict[str, dict[str, Any]] = {}
+        board: list[str] = []
+        street = "Preflop"
+        current_bet = 0.0
+        in_summary = False
+
+        def ensure(name: str) -> dict[str, Any]:
+            if name not in stats:
+                stats[name] = {
+                    "vpip": False,
+                    "pfr": False,
+                    "aggressive": False,
+                    "bets_raises": 0,
+                    "calls": 0,
+                    "folds_to_bet": 0,
+                }
+            return stats[name]
+
+        for line in lines:
+            if line.startswith("PokerStars Hand #") or line.startswith("Table "):
+                continue
+            if line.upper().startswith("*** SUMMARY ***"):
+                in_summary = True
+                continue
+            if line.startswith("***"):
+                header_street = _street_from_header(line)
+                if header_street:
+                    street = header_street
+                    if street != "Preflop":
+                        current_bet = 0.0
+                    brackets = re.findall(r"\[([^\]]+)\]", line)
+                    if header_street == "Flop" and brackets:
+                        board = _cards_from_bracket(brackets[0])
+                    elif header_street in ("Turn", "River") and brackets:
+                        if len(brackets) >= 2:
+                            board = board + _cards_from_bracket(brackets[-1])
+                        elif brackets:
+                            board = _cards_from_bracket(brackets[0])
+                continue
+
+            m = _SEAT_RE.match(line)
+            if m:
+                name = m.group(1).strip()
+                if name and name not in seats:
+                    seats.append(name)
+                    ensure(name)
+                continue
+            m = _DEALT_RE.match(line)
+            if m:
+                hero = m.group(1).strip()
+                continue
+            m = _BOARD_RE.match(line)
+            if m:
+                parsed_board = _cards_from_bracket(m.group(1))
+                if parsed_board:
+                    board = parsed_board
+                continue
+            m = _SUMMARY_SHOW_RE.match(line)
+            if m:
+                name = m.group(1).strip()
+                cards = _cards_from_bracket(m.group(2))
+                if name and cards:
+                    revealed.setdefault(name, cards)
+                continue
+            if in_summary:
+                # Summary lines only contribute revealed cards (handled above).
+                continue
+            m = _POST_RE.match(line)
+            if m:
+                name = m.group(1).strip()
+                amount = _safe_float(m.group(3))
+                if m.group(2).lower() != "ante" or current_bet == 0:
+                    current_bet = max(current_bet, amount)
+                ensure(name)
+                continue
+            m = _ACTION_LINE_RE.match(line)
+            if not m:
+                continue
+            name = m.group(1).strip()
+            action = m.group(2).strip()
+            if not name or name in ("Uncalled bet", "Board", "Total pot"):
+                continue
+            low = action.lower()
+            if low.startswith("shows"):
+                cards_match = _SHOW_RE.search(action)
+                if cards_match:
+                    cards = _cards_from_bracket(cards_match.group(1))
+                    if cards:
+                        revealed.setdefault(name, cards)
+                continue
+            if low.startswith("posts "):
+                # Defensive fallback for post lines without the captured group.
+                if "small blind" in low or "big blind" in low or "dead blind" in low:
+                    nums = re.findall(r"\d+(?:\.\d+)?", action)
+                    if nums:
+                        current_bet = max(current_bet, _safe_float(nums[0]))
+                continue
+            if low.startswith("shows") or low.startswith("mucks"):
+                continue
+            rec = ensure(name)
+            if low.startswith("folds"):
+                if current_bet > 0:
+                    rec["folds_to_bet"] += 1
+                continue
+            if low.startswith("checks"):
+                continue
+            if low.startswith("calls"):
+                rec["calls"] += 1
+                if street == "Preflop":
+                    rec["vpip"] = True
+                continue
+            if low.startswith("bets"):
+                rec["bets_raises"] += 1
+                rec["aggressive"] = True
+                if street == "Preflop":
+                    rec["vpip"] = True
+                    rec["pfr"] = True
+                nums = re.findall(r"\d+(?:\.\d+)?", action)
+                if nums:
+                    current_bet = max(current_bet, _safe_float(nums[0]))
+                continue
+            if low.startswith("raises"):
+                rec["bets_raises"] += 1
+                rec["aggressive"] = True
+                if street == "Preflop":
+                    rec["vpip"] = True
+                    rec["pfr"] = True
+                to_match = re.search(r"\bto\s+(\d+(?:\.\d+)?)", action)
+                nums = re.findall(r"\d+(?:\.\d+)?", action)
+                if to_match:
+                    current_bet = max(current_bet, _safe_float(to_match.group(1)))
+                elif nums:
+                    current_bet = max(current_bet, _safe_float(nums[-1]))
+                continue
+            if low.startswith("collected"):
+                continue
+
+        bots = [name for name in seats if name != hero]
+        if not bots and seats:
+            # Missing Dealt line: keep any non-empty seat rather than dropping hands.
+            bots = list(seats)
+        if not bots:
+            continue
+        for name in bots:
+            ensure(name)
+        hands.append({
+            "hero": hero,
+            "bots": bots,
+            "seats": seats,
+            "board": board,
+            "revealed": revealed,
+            "stats": stats,
+            "in_summary": in_summary,
+        })
+    return hands
+
+
+def _safe_float(raw: Any) -> float:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return value if value >= 0 else 0.0
+
+
+def import_hand_history(
+    path_or_text: str | os.PathLike[str],
+    profiler: BotProfiler | None = None,
+    *,
+    profiles_path: str | os.PathLike[str] | None = None,
+) -> dict[str, dict[str, int]]:
+    """Import a PokerStars-format Gambit history and update profiles.
+
+    ``path_or_text`` may be a filesystem path or the raw history text.  Every
+    non-hero bot seen is updated in the persistent :class:`BotProfiler`
+    (``storage/bot_profiles.json`` by default).  Returns ``{display_name:
+    updated_profile}`` for all bots seen.
+    """
+    if hasattr(path_or_text, "read_text"):
+        text = Path(path_or_text).read_text(encoding="utf-8", errors="replace")
+    elif isinstance(path_or_text, str) and "PokerStars Hand #" in path_or_text:
+        text = path_or_text
+    else:
+        text = Path(path_or_text).expanduser().read_text(encoding="utf-8", errors="replace")
+
+    prof = profiler if profiler is not None else BotProfiler(profiles_path)
+    hands = parse_hand_history(text)
+    display_names: dict[str, str] = {}
+    for hand in hands:
+        board = hand["board"]
+        revealed = hand["revealed"]
+        for name in hand["bots"]:
+            key = normalize_seat_name(name)
+            if key and key not in display_names:
+                display_names[key] = name
+            rec = hand["stats"].get(name) or {}
+            prof.record_hand(
+                name,
+                vpip=bool(rec.get("vpip")),
+                pfr=bool(rec.get("pfr")),
+                aggressive=bool(rec.get("aggressive")),
+                bets_raises=int(rec.get("bets_raises", 0)),
+                calls=int(rec.get("calls", 0)),
+                folds_to_bet=int(rec.get("folds_to_bet", 0)),
+                revealed_cards=revealed.get(name),
+                board_cards=board,
+                save=False,
+            )
+    if hands:
+        prof.save()
+
+    result: dict[str, dict[str, int]] = {}
+    for key, display in sorted(display_names.items(), key=lambda kv: normalize_seat_name(kv[1])):
+        result[display] = prof.get(key)
+    return result
+
+
+# Backwards/forwards friendly aliases for callers/tests.
+parse_pokerstars_hand_history = parse_hand_history
+import_pokerstars_history = import_hand_history
+
+
+def format_profile_table(profiles: Mapping[str, Mapping[str, Any]]) -> str:
+    """Render a fixed-width summary table of learned archetypes and stats."""
+    from engine.exploits import ARCHETYPES
+
+    header = (
+        f"{'Bot':<14} {'Hands':>5} {'VPIP':>6} {'PFR':>6} {'AF':>5} "
+        f"{'Bluff':>6} {'Trap':>6} {'Value':>6}  Archetype"
+    )
+    rows = [header, "-" * len(header)]
+    for name in sorted(profiles, key=lambda n: (-int(profiles[n].get("hands_seen", 0)), normalize_seat_name(n))):
+        profile = profiles[name]
+        s = profile_summary(profile)
+        archetype = classify_bot(profile, DEFAULT_FALLBACK_BOT_TYPE, min_hands=DEFAULT_MIN_HANDS)
+        label = ARCHETYPES.get(archetype, {}).get("label", archetype)
+        rows.append(
+            f"{name[:14]:<14} {s['hands_seen']:>5} {s['vpip_pct']:>5.0f}% "
+            f"{100.0 * s['pfr_hands'] / s['hands_seen'] if s['hands_seen'] else 0.0:>5.0f}% "
+            f"{s['af']:>5.1f} {s['bluff_pct']:>5.0f}% {s['trap_pct']:>5.0f}% "
+            f"{s['value_pct']:>5.0f}%  {archetype} ({label})"
+        )
+    return "\n".join(rows)
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(
+        prog="python -m engine.profiler",
+        description="Gambit opponent profiler utilities (PokerStars hand-history import).",
+    )
+    ap.add_argument(
+        "--import-hh", dest="import_hh", metavar="PATH", default=None,
+        help="import a PokerStars-format Gambit hand history file into the profile store",
+    )
+    ap.add_argument(
+        "--profiles-path", default=None,
+        help="bot profile JSON path (default: storage/bot_profiles.json or GAMBIT_BOT_PROFILES_PATH)",
+    )
+    args = ap.parse_args(argv)
+    if not args.import_hh:
+        ap.print_help()
+        return 2
+    profiler = BotProfiler(args.profiles_path)
+    profiles = import_hand_history(args.import_hh, profiler=profiler)
+    print(f"Imported hand history: {args.import_hh}")
+    print(f"Updated profiles: {profiler.path} ({len(profiles)} bots seen)")
+    print(format_profile_table(profiles))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

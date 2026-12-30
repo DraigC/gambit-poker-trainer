@@ -518,6 +518,9 @@ def parse_opponents(snapshot: Mapping[str, Any] | None) -> list[OpponentSeat]:
     return out
 
 
+DEFAULT_BIG_BLIND_BB = 1.0
+
+
 @dataclass
 class GameState:
     hero_cards: list[str] = field(default_factory=list)
@@ -531,6 +534,7 @@ class GameState:
     fingerprint: str = ""
     issues: list[str] = field(default_factory=list)
     opponents: list[OpponentSeat] = field(default_factory=list)
+    hero_stack: float = 0.0
 
     @property
     def valid(self) -> bool:
@@ -543,12 +547,27 @@ class GameState:
             and not any("duplicate" in issue for issue in self.issues)
         )
 
+    @property
+    def spr(self) -> float:
+        """Stack-to-pot ratio using the hero's live stack (bb units)."""
+        if self.hero_stack <= 0:
+            return 0.0
+        return self.hero_stack / max(float(self.pot), 1.0)
+
+    @property
+    def stack_bb(self) -> float:
+        """Hero stack measured in big blinds."""
+        if self.hero_stack <= 0:
+            return 0.0
+        return self.hero_stack / DEFAULT_BIG_BLIND_BB
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "hero_cards": list(self.hero_cards),
             "board_cards": list(self.board_cards),
             "pot": self.pot,
             "to_call": self.to_call,
+            "hero_stack": self.hero_stack,
             "available_buttons": list(self.available_buttons),
             "turn_indicator_active": self.turn_indicator_active,
             "is_hero_turn": self.is_hero_turn,
@@ -744,6 +763,23 @@ def parse_game_state(snapshot: Mapping[str, Any] | None) -> GameState:
         issues.append("to-call amount not found; defaulting to 0.0")
         to_call = 0.0
 
+    # -- hero stack -------------------------------------------------------
+    hero_stack = 0.0
+    raw_stack = snap.get("hero_stack")
+    if isinstance(raw_stack, str):
+        hero_stack = parse_number(raw_stack, default=0.0, non_negative=True)
+    elif isinstance(raw_stack, (int, float)) and not isinstance(raw_stack, bool):
+        try:
+            candidate = float(raw_stack)
+            if math.isfinite(candidate) and candidate >= 0.0:
+                hero_stack = candidate
+        except (TypeError, ValueError):
+            hero_stack = 0.0
+    if hero_stack <= 0.0:
+        stack_text = snap.get("hero_stack_text")
+        if isinstance(stack_text, str) and stack_text.strip():
+            hero_stack = parse_number(stack_text, default=0.0, non_negative=True)
+
     # -- turn indicator ---------------------------------------------------
     turn_info = snap.get("turn_indicator")
     indicator_found = isinstance(turn_info, Mapping) and _flag(turn_info, "found", True)
@@ -771,4 +807,5 @@ def parse_game_state(snapshot: Mapping[str, Any] | None) -> GameState:
         fingerprint=turn_fingerprint(hero, board, pot, to_call),
         issues=issues,
         opponents=parse_opponents(snap),
+        hero_stack=hero_stack,
     )

@@ -21,15 +21,32 @@ Mapping rules
   when no safe action exists).  Raise falls back raise -> call -> check ->
   fold.
 * Raise size = midpoint of the playbook's pot-percentage range times the pot,
-  clamped to ``[max(1.0, to_call), max(that, 1.5 * pot)]`` and rounded to 0.1.
+  clamped to ``[max(1.0, to_call), max(that, 1.5 * pot)]`` and to the hero's
+  live stack, rounded to 0.1.  Raises at >= 75% of the stack are rounded up to
+  an all-in shove so the bot never leaves a few chips behind.
+
+Strategy leak guards
+--------------------
+* Preflop weak offsuit trash is folded instead of open-limping.
+* Facing a preflop raise (>= 4 bb) or 3-bet/all-in (>= 12 bb) the required
+  equity gets a range-tightness penalty (+10% / +18%) and only genuinely
+  strong hands (pairs, broadways, suited aces/connectors) continue.  Deep
+  call-offs of 50-180 bb additionally require a premium holding.
+* Turn/river bets of >= 60% pot (or all-in) get a +12% polarized-range
+  penalty so weak single-pair hands do not stack off.
+* Short stacks (<= 20 bb) use preflop push/fold and commit cleanly postflop
+  at SPR <= 2.0 with top pair or better.  Deep stacks (>= 80 bb) tighten
+  one-pair stack-off thresholds at SPR >= 5.0.
 """
 
 from __future__ import annotations
 
+import math
 import random
 import re
 from typing import Any, Mapping
 
+from bot.parser import DEFAULT_BIG_BLIND_BB, normalize_opponent_status
 from engine.equity import (
     call_ev_bb,
     classify_verdict,
@@ -39,6 +56,7 @@ from engine.equity import (
     street_for_board,
 )
 from engine.exploits import BOT_TYPES, equity_tier, get_exploit
+from engine.profiler import evaluate_revealed_hand
 
 DEFAULT_ITERATIONS = 2500
 DEFAULT_BOT_TYPE = "calling_station"
@@ -50,6 +68,26 @@ ACTIONS = ("fold", "check", "call", "raise")
 # Raise sizing bounds (in big blinds, relative to the current pot).
 MIN_RAISE_BB = 1.0
 MAX_RAISE_POT_MULTIPLE = 1.5
+SHOVE_STACK_FRACTION = 0.75
+MIN_LEFT_BEHIND_SHOVE_BB = 4.0
+
+# Strategy leak guards (all in bb / percent equity).
+TRASH_OFFSUIT = frozenset({"J5o", "Q6o", "95o", "82o", "73o", "K3o", "54o", "Q4o"})
+PREFLOP_RAISE_TO_CALL_BB = 4.0
+PREFLOP_3BET_TO_CALL_BB = 12.0
+PREFLOP_RAISE_REQUIRED_PENALTY = 10.0
+PREFLOP_3BET_REQUIRED_PENALTY = 18.0
+DEEP_CALL_OFF_TO_CALL_BB = 50.0
+LARGE_BET_POT_FRACTION = 0.60
+LARGE_BET_REQUIRED_PENALTY = 12.0
+SHORT_STACK_BB = 20.0
+SHORT_STACK_COMMIT_SPR = 2.0
+DEEP_STACK_BB = 80.0
+DEEP_SPR = 5.0
+DEEP_ONE_PAIR_REQUIRED_PENALTY = 8.0
+DEFAULT_ACTIVE_OPPONENTS_MAX = 5
+
+_RANKS = "23456789TJQKA"
 
 # Fallback pot fractions when the playbook action carries no explicit %.
 _SIZING_FRACTION_BY_LABEL = {"small": 0.35, "medium": 0.55, "large": 0.75, "overbet": 1.10}
@@ -154,36 +192,241 @@ def sizing_fraction(exploit: Mapping[str, Any]) -> float:
     return round(max(0.0, fraction), 4)
 
 
-def clamp_raise_amount(raw_amount: float, pot: float, to_call: float) -> float:
-    """Clamp a raw raise size (bb) into legal/sane bounds, rounded to 0.1."""
+def clamp_raise_amount(
+    raw_amount: float,
+    pot: float,
+    to_call: float,
+    hero_stack: float | None = None,
+) -> float:
+    """Clamp a raw raise size (bb) into legal/sane/stack-bounded bounds.
+
+    When ``hero_stack`` is supplied the raise can never exceed the live stack,
+    and an intended bet of at least 75% of the stack (or one that would leave
+    only 1-4 bb behind) becomes a clean all-in shove.
+    """
     pot = max(0.0, float(pot))
     to_call = max(0.0, float(to_call))
     low = max(MIN_RAISE_BB, to_call)
     high = max(low, pot * MAX_RAISE_POT_MULTIPLE)
-    amount = min(high, max(low, float(raw_amount)))
+    stack = 0.0
+    if hero_stack is not None:
+        try:
+            candidate = float(hero_stack)
+            if math.isfinite(candidate) and candidate > 0:
+                stack = candidate
+        except (TypeError, ValueError):
+            stack = 0.0
+    raw = float(raw_amount)
+    if stack > 0:
+        if stack <= low:
+            return round(stack, 1)
+        if raw >= stack * SHOVE_STACK_FRACTION:
+            return round(stack, 1)
+        high = min(high, stack)
+        amount = min(high, max(low, raw))
+        if amount >= stack * SHOVE_STACK_FRACTION or (0.0 < stack - amount <= MIN_LEFT_BEHIND_SHOVE_BB):
+            amount = stack
+        return round(amount, 1)
+    amount = min(high, max(low, raw))
     return round(amount, 1)
 
 
-def raise_amount(pot: float, to_call: float, exploit: Mapping[str, Any]) -> tuple[float, float, bool]:
+def raise_amount(
+    pot: float,
+    to_call: float,
+    exploit: Mapping[str, Any],
+    hero_stack: float | None = None,
+) -> tuple[float, float, bool]:
     """Return ``(amount, fraction, was_clamped)`` for a raise intent."""
     fraction = sizing_fraction(exploit)
     raw = max(0.0, float(pot)) * fraction
-    amount = clamp_raise_amount(raw, pot, to_call)
+    amount = clamp_raise_amount(raw, pot, to_call, hero_stack=hero_stack)
     # Rounding to 0.1 bb is not "clamping"; only a bound being hit is.
     was_clamped = abs(round(raw, 1) - amount) > 1e-9
     return amount, fraction, was_clamped
+
+
+# ---------------------------------------------------------------------------
+# Hole-card / stack / opponent helpers
+# ---------------------------------------------------------------------------
+
+def _rank_value(rank: str) -> int:
+    return _RANKS.index(rank.upper()) if rank and rank.upper() in _RANKS else -1
+
+
+def preflop_hand_info(hero_cards: Any) -> dict[str, Any]:
+    """Classify two hero cards for preflop leak gates.
+
+    Returns a feature dict with ``code`` (e.g. ``AKs`` / ``Q6o`` / ``AA``),
+    pair/broadway/suited/ace/connector flags and normalized rank indices.
+    Malformed input yields conservative all-false flags.
+    """
+    info: dict[str, Any] = {
+        "valid": False,
+        "code": "",
+        "high": "",
+        "low": "",
+        "high_idx": -1,
+        "low_idx": -1,
+        "is_pair": False,
+        "is_suited": False,
+        "is_broadway": False,
+        "has_ace": False,
+        "is_suited_ace": False,
+        "is_suited_connector": False,
+        "gap": 99,
+    }
+    try:
+        cards = list(hero_cards or [])
+    except TypeError:
+        return info
+    if len(cards) != 2 or not all(isinstance(c, str) and len(c) >= 2 for c in cards):
+        return info
+    r1, s1 = cards[0][0].upper(), cards[0][1].lower()
+    r2, s2 = cards[1][0].upper(), cards[1][1].lower()
+    i1, i2 = _rank_value(r1), _rank_value(r2)
+    if i1 < 0 or i2 < 0:
+        return info
+    high_idx, low_idx = (i1, i2) if i1 >= i2 else (i2, i1)
+    high, low = _RANKS[high_idx], _RANKS[low_idx]
+    is_pair = high_idx == low_idx
+    is_suited = s1 == s2
+    if is_pair:
+        code = high + low
+    else:
+        code = high + low + ("s" if is_suited else "o")
+    is_broadway = high_idx >= _RANKS.index("T") and low_idx >= _RANKS.index("T")
+    has_ace = high_idx == _RANKS.index("A")
+    is_suited_ace = is_suited and has_ace and not is_pair
+    gap = high_idx - low_idx
+    is_suited_connector = is_suited and not is_pair and gap == 1
+    info.update(
+        valid=True,
+        code=code,
+        high=high,
+        low=low,
+        high_idx=high_idx,
+        low_idx=low_idx,
+        is_pair=is_pair,
+        is_suited=is_suited,
+        is_broadway=is_broadway,
+        has_ace=has_ace,
+        is_suited_ace=is_suited_ace,
+        is_suited_connector=is_suited_connector,
+        gap=gap,
+    )
+    return info
+
+
+def is_weak_offsuit_trash(info: Mapping[str, Any]) -> bool:
+    """True for weak offsuit trash hands that should never open-limp."""
+    if not info.get("valid") or info.get("is_pair") or info.get("is_suited"):
+        return False
+    code = str(info.get("code") or "")
+    if code in TRASH_OFFSUIT:
+        return True
+    if info.get("is_broadway") or info.get("has_ace"):
+        return False
+    return True
+
+
+def is_strong_preflop_hand(info: Mapping[str, Any]) -> bool:
+    """Genuinely strong continue range vs a raise: pairs/broadways/aces/connectors."""
+    if not info.get("valid"):
+        return False
+    return bool(
+        info.get("is_pair")
+        or info.get("is_broadway")
+        or info.get("is_suited_ace")
+        or info.get("is_suited_connector")
+    )
+
+
+def is_premium_preflop_hand(info: Mapping[str, Any]) -> bool:
+    """Premium continue range for huge 50-180 bb preflop call-offs."""
+    if not info.get("valid"):
+        return False
+    return bool(info.get("is_pair") or info.get("is_broadway") or info.get("is_suited_ace"))
+
+
+def is_short_stack_push_hand(info: Mapping[str, Any]) -> bool:
+    """Strong hands shoved at <= 20 bb preflop (no min-raise/limp)."""
+    if not info.get("valid"):
+        return False
+    return bool(info.get("is_pair") or info.get("is_broadway") or info.get("is_suited_ace"))
+
+
+def active_opponent_count(state: Any, fallback: int = DEFAULT_OPPONENTS) -> int:
+    """Count non-folded opponents clamped to ``1..5`` for equity simulation.
+
+    Uses parsed opponent seats when available; otherwise falls back to the
+    configured ``--opponents`` value.  Always returns a value in ``1..5``.
+    """
+    opponents = None
+    if hasattr(state, "opponents"):
+        opponents = getattr(state, "opponents", None)
+    elif isinstance(state, Mapping):
+        opponents = state.get("opponents")
+    try:
+        fallback_n = int(fallback)
+    except (TypeError, ValueError):
+        fallback_n = DEFAULT_OPPONENTS
+    count = 0
+    if isinstance(opponents, (list, tuple)) and opponents:
+        for seat in opponents:
+            if isinstance(seat, Mapping):
+                raw_status = seat.get("status") or ""
+                name = str(seat.get("seat_name") or seat.get("name") or "")
+            elif isinstance(seat, str):
+                raw_status = ""
+                name = seat
+            else:
+                raw_status = getattr(seat, "status", "") or ""
+                name = str(getattr(seat, "seat_name", "") or "")
+            status = normalize_opponent_status(raw_status) or str(raw_status)
+            if not status and not name and not isinstance(seat, (Mapping, str)):
+                continue
+            if status.strip().upper() in ("FOLD", "FOLDS", "FOLDED"):
+                continue
+            if not name and not status:
+                continue
+            count += 1
+        if count == 0:
+            count = 1
+    else:
+        count = fallback_n
+    return max(1, min(DEFAULT_ACTIVE_OPPONENTS_MAX, count))
 
 
 def _coerce_state(state: Any) -> dict[str, Any]:
     """Accept a GameState, a dict from GameState.as_dict(), or a raw mapping."""
     if state is None:
         raise ValueError("state is required")
+    opponents: Any = None
     if hasattr(state, "as_dict"):
         data = state.as_dict()
+        opponents = getattr(state, "opponents", None)
     elif isinstance(state, Mapping):
         data = dict(state)
+        opponents = data.get("opponents")
     else:
         raise TypeError(f"Unsupported state type: {type(state).__name__}")
+    raw_stack = data.get("hero_stack")
+    if raw_stack is None and hasattr(state, "hero_stack"):
+        raw_stack = getattr(state, "hero_stack", 0.0)
+    try:
+        hero_stack = max(0.0, float(raw_stack or 0.0))
+    except (TypeError, ValueError):
+        hero_stack = 0.0
+    if not math.isfinite(hero_stack):
+        hero_stack = 0.0
+    raw_bb = data.get("big_blind")
+    try:
+        big_blind = float(raw_bb) if raw_bb is not None else DEFAULT_BIG_BLIND_BB
+    except (TypeError, ValueError):
+        big_blind = DEFAULT_BIG_BLIND_BB
+    if not math.isfinite(big_blind) or big_blind <= 0:
+        big_blind = DEFAULT_BIG_BLIND_BB
     return {
         "hero_cards": list(data.get("hero_cards") or []),
         "board_cards": list(data.get("board_cards") or []),
@@ -191,13 +434,45 @@ def _coerce_state(state: Any) -> dict[str, Any]:
         "to_call": float(data.get("to_call") or 0.0),
         "available_buttons": [str(b).lower() for b in (data.get("available_buttons") or [])],
         "fingerprint": str(data.get("fingerprint") or ""),
+        "hero_stack": hero_stack,
+        "big_blind": big_blind,
+        "opponents": opponents,
+    }
+
+
+def _facing_all_in(st: Mapping[str, Any], to_call: float) -> bool:
+    opponents = st.get("opponents")
+    if isinstance(opponents, (list, tuple)):
+        for seat in opponents:
+            if isinstance(seat, Mapping):
+                status = str(seat.get("status") or "")
+            else:
+                status = str(getattr(seat, "status", "") or "")
+            if status.strip().upper() == "ALL-IN":
+                return True
+    hero_stack = float(st.get("hero_stack") or 0.0)
+    if hero_stack > 0 and to_call >= hero_stack - 1e-9:
+        return True
+    return False
+
+
+def _made_hand_features(hero: list[str], board: list[str]) -> dict[str, Any]:
+    if len(board) < 3 or len(hero) != 2:
+        return {"valid": False, "rank_class": None, "is_one_pair": False, "is_top_pair_plus": False}
+    verdict = evaluate_revealed_hand(hero, board)
+    rank_class = verdict.get("rank_class")
+    return {
+        "valid": bool(verdict.get("valid")),
+        "rank_class": rank_class,
+        "is_one_pair": bool(verdict.get("valid") and rank_class == 8),
+        "is_top_pair_plus": bool(verdict.get("valid") and verdict.get("is_strong")),
     }
 
 
 def decide(
     state: Any,
     bot_type: str = DEFAULT_BOT_TYPE,
-    opponents: int = DEFAULT_OPPONENTS,
+    opponents: int | None = None,
     iterations: int = DEFAULT_ITERATIONS,
     rng: random.Random | None = None,
 ) -> dict[str, Any]:
@@ -213,6 +488,8 @@ def decide(
     board: list[str] = st["board_cards"]
     pot: float = max(0.0, st["pot"])
     to_call: float = max(0.0, st["to_call"])
+    hero_stack: float = st["hero_stack"]
+    big_blind: float = st["big_blind"]
     offered_buttons: list[str] = [b for b in st["available_buttons"] if b in ACTIONS]
     # Checking is impossible when facing a bet: ignore a stray/dual "check"
     # button so the bot never tries to check into a bet.
@@ -227,6 +504,10 @@ def decide(
     all_cards = hero + board
     if len(set(all_cards)) != len(all_cards):
         raise ValueError("duplicate cards across hero and board")
+    if opponents is None:
+        # Derive the live count from parsed non-folded seats (clamped 1..5)
+        # when the caller does not pass an explicit override.
+        opponents = active_opponent_count(state)
     try:
         opponents = int(opponents)
     except (TypeError, ValueError):
@@ -243,14 +524,78 @@ def decide(
     equity = r2(equity_raw)
     street = street_for_board(board)
     required_raw = required_equity_pct(pot, to_call)
-    required = r2(required_raw)
+    stack_bb = (hero_stack / big_blind) if hero_stack > 0 else 0.0
+    spr = (hero_stack / max(pot, 1.0)) if hero_stack > 0 else 0.0
+    is_short_stack = 0.0 < stack_bb <= SHORT_STACK_BB
+    is_deep_stack = stack_bb >= DEEP_STACK_BB
+    facing_all_in = _facing_all_in(st, to_call)
+    hand_info = preflop_hand_info(hero)
+    made = _made_hand_features(hero, board)
+
+    # ---- strategy leak guards / required-equity penalties ----------------
+    notes: list[str] = []
+    required_penalty = 0.0
+    force_fold_reason: str | None = None
+    short_push = False
+    commit_allin = False
+
+    if street == "Preflop":
+        if is_weak_offsuit_trash(hand_info):
+            force_fold_reason = f"preflop trash hand {hand_info.get('code') or 'offsuit'} folds (never open-limp)"
+
+        if to_call >= PREFLOP_RAISE_TO_CALL_BB or (facing_all_in and to_call > 0):
+            if to_call >= PREFLOP_3BET_TO_CALL_BB or facing_all_in:
+                required_penalty += PREFLOP_3BET_REQUIRED_PENALTY
+                notes.append(
+                    f"preflop 3-bet/all-in range-tightness penalty +{PREFLOP_3BET_REQUIRED_PENALTY:.0f}% required equity"
+                )
+            else:
+                required_penalty += PREFLOP_RAISE_REQUIRED_PENALTY
+                notes.append(
+                    f"preflop raise range-tightness penalty +{PREFLOP_RAISE_REQUIRED_PENALTY:.0f}% required equity"
+                )
+            deep_call_off = to_call >= DEEP_CALL_OFF_TO_CALL_BB
+            strong_enough = is_strong_preflop_hand(hand_info)
+            if deep_call_off and not is_premium_preflop_hand(hand_info):
+                strong_enough = False
+            if not strong_enough:
+                force_fold_reason = (
+                    f"preflop raise defense folds {hand_info.get('code') or 'weak hand'}"
+                    + (" vs 50-180 bb call-off" if deep_call_off else "")
+                )
+
+        if is_short_stack:
+            if is_short_stack_push_hand(hand_info):
+                short_push = True
+            else:
+                force_fold_reason = "short-stack preflop push/fold: junk folds"
+    else:
+        large_bet = to_call > 0 and (
+            facing_all_in
+            or (street in ("Turn", "River") and to_call >= LARGE_BET_POT_FRACTION * max(pot, 1e-9))
+        )
+        if large_bet and street in ("Turn", "River"):
+            required_penalty += LARGE_BET_REQUIRED_PENALTY
+            notes.append(
+                f"{street.lower()} large bet/all-in polarized-range penalty +{LARGE_BET_REQUIRED_PENALTY:.0f}% required equity"
+            )
+        if is_deep_stack and spr >= DEEP_SPR and to_call > 0 and made["is_one_pair"]:
+            required_penalty += DEEP_ONE_PAIR_REQUIRED_PENALTY
+            notes.append(
+                f"deep stack (SPR {spr:.1f}) one-pair stack-off threshold +{DEEP_ONE_PAIR_REQUIRED_PENALTY:.0f}% required equity"
+            )
+        if is_short_stack and spr <= SHORT_STACK_COMMIT_SPR and made["is_top_pair_plus"]:
+            commit_allin = True
+            notes.append("short-stack postflop commit: SPR <= 2.0 with top pair+ -> commit cleanly")
+
+    effective_required_raw = min(100.0, required_raw + required_penalty)
+    required = r2(effective_required_raw)
     ev = r2(call_ev_bb(equity_raw, pot, to_call))
-    verdict, tone = classify_verdict(equity_raw, required_raw, to_call)
+    verdict, tone = classify_verdict(equity_raw, effective_required_raw, to_call)
     exploit = get_exploit(bot_type, street, equity)
     tier = equity_tier(equity)
 
     # ---- intent + verdict reconciliation ----------------------------------
-    notes: list[str] = []
     action_text = str(exploit["action"])
     intent = classify_intent(action_text, str(exploit.get("bluff_frequency") or ""))
     exploit_intent = intent
@@ -262,6 +607,41 @@ def decide(
     elif intent == "raise" and to_call > 0 and _is_checked_to_only(action_text):
         notes.append(f"'{action_text}' only applies when checked to; facing a bet -> call")
         intent = "call"
+
+    # Strategy gates override the playbook where a leak was detected.
+    if force_fold_reason:
+        if intent != "fold":
+            notes.append(f"{force_fold_reason}")
+        elif force_fold_reason not in notes:
+            notes.append(force_fold_reason)
+        intent = "fold"
+    elif short_push:
+        # Preflop <= 20 bb: shove strong hands, never min-raise/limp.
+        if to_call >= hero_stack > 0 and "call" in buttons:
+            intent = "call"
+            notes.append("short-stack preflop push/fold: call all-in with strong hand")
+        else:
+            intent = "raise"
+            notes.append("short-stack preflop push/fold: shove all-in (no min-raise/limp)")
+    elif commit_allin:
+        if to_call >= hero_stack > 0 and "call" in buttons:
+            intent = "call"
+            notes.append("short-stack commit: call all-in with top pair+")
+        else:
+            intent = "raise"
+            notes.append("short-stack commit: shove all-in with top pair+")
+
+    if (
+        not commit_allin
+        and not short_push
+        and is_deep_stack
+        and spr >= DEEP_SPR
+        and to_call > 0
+        and made["is_one_pair"]
+        and intent == "raise"
+    ):
+        intent = "call" if "call" in buttons else "check"
+        notes.append("deep-stack one-pair pot control: do not raise/stack off at SPR >= 5.0")
 
     # ---- choose an available button --------------------------------------
     chosen: str | None = None
@@ -294,13 +674,34 @@ def decide(
             chosen = ACTION_NONE
             notes.append("free check but no check button present; refusing to fold")
 
+    # A raise that would exceed the live stack is simply an all-in call.
+    if chosen == "raise" and hero_stack > 0 and to_call >= hero_stack - 1e-9 and "call" in buttons:
+        chosen = "call"
+        notes.append("raise exceeds live stack -> call all-in")
+
     # ---- raise sizing -----------------------------------------------------
     amount: float | None = None
     fraction: float | None = None
     if chosen == "raise":
-        amount, fraction, was_clamped = raise_amount(pot, to_call, exploit)
-        if was_clamped:
-            notes.append(f"raise size clamped into [{max(MIN_RAISE_BB, to_call):.1f}, {max(max(MIN_RAISE_BB, to_call), pot * MAX_RAISE_POT_MULTIPLE):.1f}] bb")
+        if (short_push or commit_allin) and hero_stack > 0:
+            amount = round(hero_stack, 1)
+            fraction = None
+        else:
+            amount, fraction, was_clamped = raise_amount(
+                pot,
+                to_call,
+                exploit,
+                hero_stack=hero_stack if hero_stack > 0 else None,
+            )
+            if was_clamped:
+                high_bound = max(max(MIN_RAISE_BB, to_call), pot * MAX_RAISE_POT_MULTIPLE)
+                if hero_stack > 0:
+                    high_bound = max(min(hero_stack, high_bound), max(MIN_RAISE_BB, to_call))
+                notes.append(
+                    f"raise size clamped into [{max(MIN_RAISE_BB, to_call):.1f}, {high_bound:.1f}] bb"
+                )
+            if hero_stack > 0 and amount >= hero_stack - 1e-9:
+                notes.append(f"raise sized to all-in shove ({hero_stack:.1f} bb)")
 
     fingerprint = st["fingerprint"] or (
         f"{','.join(hero)}|{','.join(board)}|{pot:.2f}|{to_call:.2f}"
@@ -314,6 +715,8 @@ def decide(
         "win_pct": r2(sim["win_pct"]),
         "tie_pct": r2(sim["tie_pct"]),
         "required_equity_pct": required,
+        "base_required_equity_pct": r2(required_raw),
+        "required_equity_penalty_pct": r2(required_penalty),
         "ev_bb": ev,
         "verdict": verdict,
         "verdict_tone": tone,
@@ -326,6 +729,9 @@ def decide(
         "board_cards": board,
         "pot": pot,
         "to_call": to_call,
+        "hero_stack": hero_stack,
+        "stack_bb": r2(stack_bb),
+        "spr": r2(spr),
         "available_buttons": offered_buttons,
         "sizing_fraction": fraction,
         "exploit": exploit,

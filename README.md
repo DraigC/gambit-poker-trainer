@@ -104,10 +104,13 @@ cd /home/draig/opencode-lab/poker-trainer
 - **Opponent profiling / auto-archetype:** every poll reads non-hero seats
   (`seat_name`, action status `FOLD`/`CHECK`/`CALL`/`BET`/`RAISE`/`ALL-IN`, and
   any visible face-up cards decoded from Gambit SVG faces; card backs and hidden
-  hands simply yield no revealed cards). Profiles are keyed by normalised seat
-  name, persisted atomically to `storage/bot_profiles.json`, and track
+  hands simply yield no revealed cards). Showdown reveals are captured on every
+  poll even when it is not Hero's turn or Hero already folded, feeding
+  `(seat_name, revealed_cards, board_cards, seat_action)` into bluff / trap /
+  value tracking. Profiles are keyed by normalised seat name, persisted
+  atomically to `storage/bot_profiles.json`, and track
   `hands_seen`, `vpip_hands`, `pfr_hands`, `bets_raises`, `calls`,
-  `folds_to_bet`, `revealed_bluffs`, `revealed_traps`, and
+  `folds_to_bet`, `revealed_bluffs`, `revealed_traps`, `revealed_values`, and
   `revealed_hands_count`. Once a bot reaches 10 observed hands, `classify_bot`
   learns its archetype: high trap rate → `trapper`; VPIP ≥45% + AF <1.2 + low
   bluffs → `calling_station`; VPIP ≥40% + AF ≥2.0 (or high revealed bluffs) →
@@ -117,12 +120,20 @@ cd /home/draig/opencode-lab/poker-trainer
   back to `--bot-type`. The HUD shows the learned profile, e.g.
   `vs BotName (learned: LAG, 24h | VPIP 54% AF 2.8 Bluff 38%)`.
 - Flags: `--bot-type nit|calling_station|tag|lag|trapper` (default
-  `calling_station`), `--opponents N` (default `1`), `--poll-ms MS` (default
+  `calling_station`), `--opponents N` (default `1`; used as fallback when no
+  non-hero seats are parsed — live decisions dynamically count non-folded
+  opponents clamped to `1..5`), `--poll-ms MS` (default
   `800`, minimum `50`), `--url`, `--browser-path PATH` (override auto-detected
   Brave), `--auto-rebuy` (default) / `--no-auto-rebuy`, `--max-rebuys N`
   (default `10`; `0` = unlimited), `--auto-profile` (default) /
   `--no-auto-profile` (force static `--bot-type`), `--profiles-path PATH`,
   plus extras `--once`, `--seed N`, `--profile-dir DIR`, `--headless`, `--json`.
+- **PokerStars hand-history import:**
+  `./venv/bin/python -m engine.profiler --import-hh <hand_history_gambit.txt>`
+  parses PokerStars-format Gambit histories into `storage/bot_profiles.json`
+  for every non-hero bot seen and prints a summary table of learned archetypes
+  and VPIP / PFR / AF / bluff / trap / value stats. `--profiles-path PATH`
+  overrides the output JSON.
 
 ### Decision rules
 
@@ -131,7 +142,19 @@ Built on `engine.equity.monte_carlo_equity(..., iterations=2500)` +
 
 - **Value raise** (playbook line is a value bet/raise and a Raise button is
   available) → `raise` sized by the midpoint of the playbook's `%` range
-  (fallback by sizing label), clamped to `[max(1.0, to_call), max(..., 1.5 × pot)]`.
+  (fallback by sizing label), clamped to `[max(1.0, to_call), max(..., 1.5 × pot)]`
+  and to Hero's live stack; bets at ≥75% of the stack (or leaving 1–4 bb
+  behind) become a clean all-in shove.
+- **Leak guards:** preflop weak offsuit trash folds instead of open-limping;
+  facing a preflop raise (≥4 bb) / 3-bet or all-in (≥12 bb) adds +10% / +18%
+  required-equity range-tightness penalties and only continues with strong
+  hands (pairs, broadways, suited aces/connectors), with premium-only deep
+  50–180 bb call-offs; turn/river bets ≥60% pot or all-in add a +12%
+  polarized-range penalty. Hero stack comes from
+  `[data-testid="hero-seat-block"] [data-testid="seat-stack"]` and the HUD shows
+  `Stack: N bb | SPR: X`. Short stacks (≤20 bb) use preflop push/fold and
+  commit at SPR ≤2 with top pair+; deep stacks (≥80 bb) tighten one-pair
+  stack-offs at SPR ≥5.
 - **Call / +EV / free check** → prefer `check` when `to_call == 0` and Check is
   available, otherwise `call`.
 - **−EV Fold** with `to_call > 0` → `fold`. The bot **never folds when a check

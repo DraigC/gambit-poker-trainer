@@ -388,3 +388,158 @@ def test_decide_rejects_invalid_input(kwargs: dict, message: str) -> None:
 
 def test_default_iterations_constant_is_2500() -> None:
     assert DEFAULT_ITERATIONS == 2500
+
+
+# ---------------------------------------------------------------------------
+# Live leak fixes: preflop ranges, turn/river penalties, stack & SPR
+# ---------------------------------------------------------------------------
+
+def _state_with_stack(
+    hero: list[str],
+    board: list[str],
+    pot: float,
+    to_call: float,
+    buttons: list[str],
+    hero_stack: float,
+):
+    return GameState(
+        hero_cards=list(hero),
+        board_cards=list(board),
+        pot=float(pot),
+        to_call=float(to_call),
+        available_buttons=list(buttons),
+        turn_indicator_active=True,
+        is_hero_turn=True,
+        street=street_for_board(board),
+        fingerprint=turn_fingerprint(hero, board, pot, to_call),
+        issues=[],
+        hero_stack=float(hero_stack),
+    )
+
+
+@pytest.mark.parametrize(
+    "hero",
+    [
+        ["Js", "5d"],  # J5o
+        ["Qs", "6d"],  # Q6o
+        ["9s", "5d"],  # 95o
+        ["8s", "2d"],  # 82o
+        ["7s", "3d"],  # 73o
+        ["Ks", "3d"],  # K3o
+        ["4s", "5d"],  # 45o
+    ],
+)
+def test_preflop_weak_offsuit_trash_folds_instead_of_limping(hero: list[str]) -> None:
+    d = decide_fixed(hero, [], 4, 1, ALL_BUTTONS, bot="calling_station")
+    assert d["action"] == "fold", (hero, d["action"], d["exploit"]["action"], d["notes"])
+    assert any("trash" in n for n in d["notes"])
+
+
+def test_preflop_raise_and_3bet_tighten_required_equity() -> None:
+    # A genuinely strong hand continues versus a raise, but pays +10% req.
+    vs_raise = decide_fixed(["As", "Qs"], [], 30, 6, ALL_BUTTONS, bot="calling_station")
+    assert vs_raise["required_equity_penalty_pct"] == 10.0
+    assert vs_raise["required_equity_pct"] == pytest.approx(
+        vs_raise["base_required_equity_pct"] + 10.0
+    )
+    assert vs_raise["action"] != "fold"
+    assert any("preflop raise range-tightness penalty +10%" in n for n in vs_raise["notes"])
+
+    # Facing a 3-bet / all-in the penalty is +18%; AA still continues.
+    vs_3bet = decide_fixed(["As", "Ad"], [], 60, 15, ALL_BUTTONS, bot="calling_station")
+    assert vs_3bet["required_equity_penalty_pct"] == 18.0
+    assert vs_3bet["required_equity_pct"] == pytest.approx(
+        vs_3bet["base_required_equity_pct"] + 18.0
+    )
+    assert vs_3bet["action"] != "fold"
+    assert any("preflop 3-bet/all-in range-tightness penalty +18%" in n for n in vs_3bet["notes"])
+
+
+@pytest.mark.parametrize("hero", [["Qs", "6d"], ["Qs", "4d"], ["5s", "4s"]])
+def test_deep_preflop_call_offs_with_trash_or_54s_fold(hero: list[str]) -> None:
+    d = decide_fixed(hero, [], 60, 60, ALL_BUTTONS, bot="calling_station")
+    assert d["action"] == "fold", (hero, d["action"], d["notes"])
+    assert any("50-180 bb call-off" in n for n in d["notes"])
+
+
+def test_turn_and_river_large_bet_adds_polarized_range_penalty() -> None:
+    # River bet of 150 into 250 = 60% pot -> +12% required equity.
+    d = decide_fixed(
+        ["Qd", "7c"], ["Qs", "Jh", "2c", "9d", "4c"], 250, 150, ALL_BUTTONS,
+        bot="calling_station",
+    )
+    assert d["required_equity_penalty_pct"] == 12.0
+    assert d["required_equity_pct"] == pytest.approx(d["base_required_equity_pct"] + 12.0)
+    assert any("polarized-range penalty +12%" in n for n in d["notes"])
+
+    # Small river bet (<60% pot) gets no large-bet penalty.
+    small = decide_fixed(
+        ["Qd", "7c"], ["Qs", "Jh", "2c", "9d", "4c"], 250, 50, ALL_BUTTONS,
+        bot="calling_station",
+    )
+    assert small["required_equity_penalty_pct"] == 0.0
+
+    # Turn all-in also triggers the turn/river penalty even if tiny relative to pot.
+    turn_allin = decide_fixed(
+        ["Qd", "7c"], ["Qs", "Jh", "2c", "9d"], 250, 500, ALL_BUTTONS,
+        bot="calling_station",
+    )
+    assert turn_allin["required_equity_penalty_pct"] >= 12.0
+
+
+def test_short_stack_preflop_push_fold_and_postflop_commit() -> None:
+    # <=20 bb strong hand: shove all-in instead of min-raise/limp.
+    shove = decide(
+        _state_with_stack(["As", "Ad"], [], 3, 1, ALL_BUTTONS, 15.0),
+        bot_type="calling_station", iterations=2500, rng=random.Random(7),
+    )
+    assert shove["action"] == "raise" and shove["amount"] == 15.0
+    assert shove["stack_bb"] == 15.0
+    assert any("short-stack preflop push/fold" in n for n in shove["notes"])
+
+    # Short-stack junk folds preflop.
+    junk = decide(
+        _state_with_stack(["7h", "2s"], [], 3, 1, ALL_BUTTONS, 15.0),
+        bot_type="calling_station", iterations=2500, rng=random.Random(7),
+    )
+    assert junk["action"] == "fold"
+    assert any("short-stack preflop push/fold" in n for n in junk["notes"])
+
+    # SPR <= 2 postflop with top pair+: commit cleanly (all-in shove).
+    commit = decide(
+        _state_with_stack(["Qd", "7c"], ["Qs", "Jh", "2c"], 10, 0, ["check", "raise"], 20.0),
+        bot_type="calling_station", iterations=2500, rng=random.Random(7),
+    )
+    assert commit["spr"] == 2.0
+    assert commit["action"] == "raise" and commit["amount"] == 20.0
+    assert any("short-stack postflop commit" in n for n in commit["notes"])
+
+
+def test_deep_stack_tightens_one_pair_stack_off_thresholds() -> None:
+    d = decide(
+        _state_with_stack(["Qd", "7c"], ["Qs", "Jh", "2c"], 20, 15, ALL_BUTTONS, 200.0),
+        bot_type="calling_station", iterations=2500, rng=random.Random(7),
+    )
+    assert d["spr"] == 10.0 and d["stack_bb"] == 200.0
+    assert d["required_equity_penalty_pct"] >= 8.0
+    assert any("deep stack" in n and "one-pair" in n for n in d["notes"])
+    assert d["action"] != "raise"
+
+
+def test_raise_sizes_clamp_to_hero_stack_and_shove_near_all_in() -> None:
+    assert clamp_raise_amount(100, 100, 0, hero_stack=150) == 100.0
+    assert clamp_raise_amount(120, 100, 0, hero_stack=150) == 150.0  # >=75% stack -> shove
+    assert clamp_raise_amount(200, 100, 0, hero_stack=150) == 150.0
+    assert clamp_raise_amount(74, 100, 0, hero_stack=100) == 74.0
+    assert clamp_raise_amount(75, 100, 0, hero_stack=100) == 100.0
+    # Even below 75%, never leave 1-4 bb behind.
+    assert clamp_raise_amount(6.5, 100, 0, hero_stack=10) == 10.0
+
+    # Full decision on a 20 bb stack with a huge pot: intended 55 bb value
+    # bet is clamped and rounded up to a clean all-in shove.
+    d = decide(
+        _state_with_stack(["Ah", "Kd"], ["Qs", "Jh", "2c"], 100, 0, ["check", "raise"], 20.0),
+        bot_type="calling_station", iterations=2500, rng=random.Random(7),
+    )
+    assert d["action"] == "raise" and d["amount"] == 20.0
+    assert any("all-in shove" in n for n in d["notes"])

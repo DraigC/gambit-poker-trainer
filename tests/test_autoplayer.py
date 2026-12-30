@@ -210,10 +210,14 @@ def test_hud_printer_dry_run_lines_are_exact() -> None:
     printer.hud(state, dec, live=False)
     lines = stream.getvalue().splitlines()
     assert lines[0] == (
-        f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Eq: {dec['equity_pct']:.1f}% vs Req: {dec['required_equity_pct']:.1f}% | "
+        f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Stack: — | SPR: — | "
+        f"Eq: {dec['equity_pct']:.1f}% vs Req: {dec['required_equity_pct']:.1f}% | "
         "Action: RAISE 55.0 (DRY-RUN)"
     )
-    assert lines[0].startswith("[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Eq: 63.3% vs Req: 33.3% | Action: RAISE 55.0 (DRY-RUN)")
+    assert lines[0].startswith(
+        "[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Stack: — | SPR: — | "
+        "Eq: 63.3% vs Req: 33.3% | Action: RAISE 55.0 (DRY-RUN)"
+    )
     assert lines[1].strip() == f"vs Calling Station · Strong · 55–74% | EV +{dec['ev_bb']:.2f} bb | +EV Call"
     assert lines[2].strip() == "Playbook: Value Bet 50%–60% Pot [Medium, 55% pot; bluff: Zero]"
     assert lines[3].strip() == "Why: " + dec["reasoning"]
@@ -735,3 +739,117 @@ def test_autoplayer_hand_id_is_stable_across_streets_and_rolls_over(tmp_path) ->
     p = profiler.get("Wendy")
     assert p["hands_seen"] == 2 and p["bets_raises"] == 1 and p["pfr_hands"] == 1
     assert player._hand_seq == 2
+
+# ---------------------------------------------------------------------------
+# Live leak-fix integration: HUD stack/SPR, dynamic opponents, showdowns
+# ---------------------------------------------------------------------------
+
+def test_hud_displays_hero_stack_bb_and_spr() -> None:
+    stream = io.StringIO()
+    printer = HudPrinter(color=False, stream=stream)
+    state = GameState(
+        hero_cards=["Ah", "Kd"], board_cards=["Qs", "Jh", "2c"], pot=44.0, to_call=0.0,
+        available_buttons=["check", "raise"], turn_indicator_active=True, is_hero_turn=True,
+        street="Flop", fingerprint="stack-test", hero_stack=185.0,
+    )
+    dec = decide(state, bot_type="calling_station", iterations=1200, rng=random.Random(7))
+    printer.hud(state, dec, live=False)
+    line = stream.getvalue().splitlines()[0]
+    assert "Stack: 185 bb | SPR: 4.2 |" in line
+
+
+def test_autoplayer_uses_dynamic_active_opponent_count(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    stream = io.StringIO()
+    snap = _player_snapshot([
+        ("Active1", "CALL", []),
+        ("Folded1", "FOLD", []),
+        ("Active2", "BET", []),
+        ("Folded2", "FOLD", []),
+        ("Active3", "CHECK", []),
+    ])
+    player = _profile_player(
+        ["--dry-run", "--profiles-path", str(path)], stream, profiler, monkeypatch, snap,
+    )
+    result = player._cycle()
+    assert result["status"] == "decided"
+    assert result["decision"]["opponents"] == 3
+
+    # Six active opponents are clamped to the 5-max simulation cap.
+    six_active = _player_snapshot([(f"Bot{i}", "CALL", []) for i in range(6)])
+    player2 = _profile_player(
+        ["--dry-run", "--profiles-path", str(path)], io.StringIO(), BotProfiler(path),
+        monkeypatch, six_active,
+    )
+    assert player2._cycle()["decision"]["opponents"] == 5
+
+    # Every opponent folded -> clamp to at least 1 opponent.
+    all_folded = _player_snapshot([("Folded1", "FOLD", []), ("Folded2", "FOLD", [])])
+    player3 = _profile_player(
+        ["--dry-run", "--profiles-path", str(path)], io.StringIO(), BotProfiler(path),
+        monkeypatch, all_folded,
+    )
+    assert player3._cycle()["decision"]["opponents"] == 1
+
+
+def test_autoplayer_captures_showdown_reveals_when_not_hero_turn(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    snap = _player_snapshot(
+        [
+            ("Wendy", "BET", ["7c", "2d"]),      # weak high card + aggression -> bluff
+            ("Nelson", "BET", ["Ah", "Ad"]),     # trips + aggression -> value
+            ("Charles", "CHECK", ["Qs", "Qc"]),  # trips + passive -> trap
+        ],
+        board=("As", "Ks", "Qh", "9d", "4c"),
+        pot=250, to_call=0, buttons=(), turn=False,
+        street_text="Waiting for opponent bot…",
+    )
+    player = _profile_player(
+        ["--dry-run", "--profiles-path", str(path)], io.StringIO(), profiler, monkeypatch, snap,
+    )
+    result = player._cycle()
+    assert result["status"] == "waiting"  # hero_turn is False, yet reveals were learned
+
+    wendy = profiler.get("Wendy")
+    assert wendy["hands_seen"] == 1 and wendy["revealed_hands_count"] == 1
+    assert wendy["revealed_bluffs"] == 1 and wendy["revealed_values"] == 0
+    nelson = profiler.get("Nelson")
+    assert nelson["revealed_hands_count"] == 1 and nelson["revealed_values"] == 1
+    charles = profiler.get("Charles")
+    assert charles["revealed_hands_count"] == 1 and charles["revealed_traps"] == 1
+
+    # Persisted for the next session.
+    reloaded = BotProfiler(path)
+    assert reloaded.get("Wendy")["revealed_bluffs"] == 1
+    assert reloaded.get("Nelson")["revealed_values"] == 1
+    assert reloaded.get("Charles")["revealed_traps"] == 1
+
+
+def test_autoplayer_captures_showdown_after_hero_folded_with_hidden_cards(tmp_path) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    args = build_parser().parse_args(["--profiles-path", str(path)])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=io.StringIO()),
+        rng=random.Random(1), profiler=profiler,
+    )
+
+    def state(hero, board, street, status, cards):
+        return GameState(
+            hero_cards=list(hero), board_cards=list(board), pot=100.0, to_call=0.0,
+            available_buttons=[], turn_indicator_active=False, is_hero_turn=False,
+            street=street, fingerprint="x",
+            opponents=[OpponentSeat(seat_name="Wendy", status=status, revealed_cards=list(cards))],
+        )
+
+    # Hero still sees their cards and folds later in the hand.
+    player._observe_opponents(state(["Ah", "Kd"], [], "Preflop", "BET", []))
+    # At showdown Hero's cards may be hidden; the same hand id must be retained.
+    player._observe_opponents(state([], ["As", "Ks", "Qh", "9d", "4c"], "River", "BET", ["7c", "2d"]))
+    p = profiler.get("Wendy")
+    assert p["hands_seen"] == 1
+    assert p["revealed_hands_count"] == 1 and p["revealed_bluffs"] == 1
+    assert player._hand_seq == 1
+

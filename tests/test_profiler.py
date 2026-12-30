@@ -16,7 +16,11 @@ from engine.profiler import (
     empty_profile,
     evaluate_revealed_hand,
     format_learned_stats,
+    format_profile_table,
+    import_hand_history,
+    main as profiler_main,
     normalize_seat_name,
+    parse_hand_history,
     profile_summary,
 )
 
@@ -56,6 +60,7 @@ def test_record_hand_updates_all_stats_and_saves_atomically(tmp_path: Path) -> N
         "folds_to_bet": 1,
         "revealed_bluffs": 1,
         "revealed_traps": 0,
+        "revealed_values": 0,
         "revealed_hands_count": 1,
     }
     assert profiler.get("bot alpha") == stats
@@ -219,3 +224,138 @@ def test_format_learned_stats_matches_hud_example() -> None:
         revealed_hands_count=8, revealed_bluffs=3,
     )
     assert format_learned_stats(profile) == "24h | VPIP 54% AF 2.8 Bluff 38%"
+
+# ---------------------------------------------------------------------------
+# Showdown helper + PokerStars hand-history import
+# ---------------------------------------------------------------------------
+
+def test_observe_showdown_records_bluff_trap_and_value(tmp_path: Path) -> None:
+    profiler = BotProfiler(tmp_path / "p.json")
+    board = ["As", "Ks", "Qh", "9d", "4c"]
+    profiler.observe_showdown("Bluffy", ["7c", "2d"], board, "BET", hand_id="1", street="River")
+    profiler.observe_showdown("Trappy", ["Ah", "Ad"], board, "CHECK", hand_id="2", street="River")
+    profiler.observe_showdown("Valuer", ["Qs", "Qc"], board, "BET", hand_id="3", street="River")
+    assert profiler.get("Bluffy")["revealed_hands_count"] == 1
+    assert profiler.get("Bluffy")["revealed_bluffs"] == 1
+    assert profiler.get("Trappy")["revealed_traps"] == 1
+    assert profiler.get("Valuer")["revealed_values"] == 1
+    assert profiler.get("Valuer")["revealed_bluffs"] == 0
+
+
+POKERSTARS_SAMPLE = """PokerStars Hand #1: Hold'em No Limit ($1/$2) - 2026/12/29 16:54:05 UTC
+Table 'Gambit Bots' 6-max Seat #2 is the button
+Seat 1: tryhard4159 (200 in chips)
+Seat 2: Wendy (200 in chips)
+Seat 3: Jade (200 in chips)
+Seat 4: Nelson (200 in chips)
+Nelson: posts small blind 1
+Jade: posts big blind 2
+*** HOLE CARDS ***
+Dealt to tryhard4159 [8d 9d]
+Wendy: folds
+tryhard4159: raises 3 to 5
+Jade: calls 3
+Nelson: folds
+*** FLOP *** [Qh 6d 5s]
+Jade: checks
+tryhard4159: bets 6
+Jade: folds
+tryhard4159 collected 12 from pot
+*** SUMMARY ***
+Total pot 12 | Rake 0
+Board [Qh 6d 5s]
+Seat 1: tryhard4159 collected (12)
+Seat 2: Wendy folded before Flop (didn't bet)
+Seat 3: Jade folded on the Flop
+Seat 4: Nelson folded before Flop
+
+PokerStars Hand #2: Hold'em No Limit ($1/$2) - 2026/12/29 17:01:00 UTC
+Table 'Gambit Bots' 6-max Seat #2 is the button
+Seat 1: tryhard4159 (200 in chips)
+Seat 2: Wendy (200 in chips)
+Seat 3: Jade (200 in chips)
+Wendy: posts small blind 1
+Jade: posts big blind 2
+*** HOLE CARDS ***
+Dealt to tryhard4159 [Ah Kd]
+tryhard4159: raises 4 to 6
+Wendy: calls 4
+Jade: folds
+*** FLOP *** [As 7c 2d]
+Wendy: checks
+tryhard4159: bets 8
+Wendy: calls 8
+*** TURN *** [As 7c 2d] [9h]
+Wendy: checks
+tryhard4159: checks
+*** RIVER *** [As 7c 2d 9h] [4s]
+Wendy: bets 20
+tryhard4159: calls 20
+*** SHOW DOWN ***
+tryhard4159: shows [Ah Kd] (a pair of Aces)
+Wendy: shows [5c 6d] (high card Ace)
+tryhard4159 collected 68 from pot
+*** SUMMARY ***
+Total pot 68 | Rake 0
+Board [As 7c 2d 9h 4s]
+Seat 1: tryhard4159 showed [Ah Kd] and won (68) with a pair of Aces
+Seat 2: Wendy showed [5c 6d] and lost with high card Ace
+Seat 3: Jade folded before Flop
+"""
+
+
+def test_parse_pokerstars_hand_history_extracts_seats_actions_and_reveals() -> None:
+    hands = parse_hand_history(POKERSTARS_SAMPLE)
+    assert len(hands) == 2
+    first, second = hands
+    assert first["hero"] == "tryhard4159"
+    assert set(first["bots"]) == {"Wendy", "Jade", "Nelson"}
+    assert first["stats"]["Jade"]["vpip"] is True
+    assert first["stats"]["Jade"]["calls"] == 1
+    assert first["stats"]["Jade"]["folds_to_bet"] == 1
+    assert first["stats"]["Nelson"]["folds_to_bet"] == 1
+    assert second["board"] == ["As", "7c", "2d", "9h", "4s"]
+    assert second["revealed"]["Wendy"] == ["5c", "6d"]
+    assert second["stats"]["Wendy"]["vpip"] is True
+    assert second["stats"]["Wendy"]["calls"] == 2
+    assert second["stats"]["Wendy"]["bets_raises"] == 1
+    assert parse_hand_history("") == [] and parse_hand_history(None) == []
+
+
+def test_import_hand_history_updates_profiles_and_cli_prints_summary(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    hh_path = tmp_path / "hand_history_gambit_test.txt"
+    hh_path.write_text(POKERSTARS_SAMPLE, encoding="utf-8")
+    profiles_path = tmp_path / "bot_profiles.json"
+
+    rc = profiler_main(["--import-hh", str(hh_path), "--profiles-path", str(profiles_path)])
+    assert rc == 0
+    output = capsys.readouterr().out
+    assert "Wendy" in output and "Jade" in output and "Nelson" in output
+    assert "Archetype" in output and "tryhard4159" not in output
+
+    on_disk = json.loads(profiles_path.read_text(encoding="utf-8"))
+    assert set(on_disk) == {"wendy", "jade", "nelson"}
+    assert "tryhard4159" not in on_disk
+    wendy = on_disk["wendy"]
+    assert wendy["hands_seen"] == 2
+    assert wendy["vpip_hands"] == 1 and wendy["pfr_hands"] == 0
+    assert wendy["calls"] == 2 and wendy["bets_raises"] == 1
+    assert wendy["folds_to_bet"] == 1
+    assert wendy["revealed_hands_count"] == 1 and wendy["revealed_bluffs"] == 1
+    jade = on_disk["jade"]
+    assert jade["hands_seen"] == 2 and jade["vpip_hands"] == 1
+    assert jade["calls"] == 1 and jade["folds_to_bet"] == 2
+    nelson = on_disk["nelson"]
+    assert nelson["hands_seen"] == 1 and nelson["folds_to_bet"] == 1
+
+    # Re-importing accumulates (does not reset) existing profiles.
+    merged = import_hand_history(hh_path, profiles_path=profiles_path)
+    assert merged["Wendy"]["hands_seen"] == 4
+    assert json.loads(profiles_path.read_text(encoding="utf-8"))["wendy"]["hands_seen"] == 4
+
+    # Table helper remains usable directly for already-loaded profiles.
+    table = format_profile_table({"Wendy": on_disk["wendy"]})
+    assert "Wendy" in table and "Archetype" in table
+

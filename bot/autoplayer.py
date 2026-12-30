@@ -37,6 +37,7 @@ from bot.decision import (
     DEFAULT_BOT_TYPE,
     DEFAULT_ITERATIONS,
     DEFAULT_OPPONENTS,
+    active_opponent_count,
     decide,
 )
 from bot.parser import GameState, OpponentSeat, parse_game_state
@@ -162,9 +163,15 @@ class HudPrinter:
         else:
             action_txt = action.upper()
 
+        hero_stack = float(getattr(state, "hero_stack", 0.0) or 0.0)
+        if hero_stack > 0:
+            stack_txt = f"Stack: {getattr(state, 'stack_bb', hero_stack):g} bb | SPR: {getattr(state, 'spr', 0.0):.1f}"
+        else:
+            stack_txt = "Stack: — | SPR: —"
         head = (
             self.paint(f"[{street}]", "cyan", "bold")
             + f" Hero: {' '.join(state.hero_cards)} | Board: {board_txt} | "
+            + f"{stack_txt} | "
             + f"Eq: {float(decision['equity_pct']):.1f}% vs Req: {float(decision['required_equity_pct']):.1f}% | "
             + self.paint(f"Action: {action_txt}", _ACTION_COLORS.get(action, "white"), "bold")
             + " "
@@ -496,7 +503,15 @@ class AutoPlayer:
         hero = tuple(state.hero_cards)
         board_len = len(state.board_cards)
         new_hand = self._hand_id is None
-        if self._last_hero_cards is not None and hero != self._last_hero_cards:
+        # Only a complete, different hero hand signals a new deal.  During a
+        # showdown after Hero folded the site may temporarily hide Hero cards
+        # (hero == empty); that must not split the same hand in two.
+        if (
+            self._last_hero_cards is not None
+            and len(hero) == 2
+            and len(self._last_hero_cards) == 2
+            and hero != self._last_hero_cards
+        ):
             new_hand = True
         if board_len == 0 and self._last_board_len > 0:
             new_hand = True
@@ -505,13 +520,18 @@ class AutoPlayer:
         if new_hand:
             self._hand_seq += 1
             self._hand_id = f"h{self._hand_seq}"
-        self._last_hero_cards = hero
+        if len(hero) == 2 or self._last_hero_cards is None:
+            self._last_hero_cards = hero
         self._last_street_idx = street_idx
         self._last_board_len = board_len
         return self._hand_id
 
     def _observe_opponents(self, state: GameState) -> None:
-        """Feed every observed non-hero seat into the persistent profiler."""
+        """Feed every observed non-hero seat into the persistent profiler.
+
+        Runs on every poll *before* the hero-turn gate, so showdown reveals
+        are captured even when ``hero_turn`` is False or Hero folded earlier.
+        """
         if not self.auto_profile or not state.opponents:
             return
         hand_id = self._hand_id_for_state(state)
@@ -520,16 +540,26 @@ class AutoPlayer:
             seat_name, status, cards = self._seat_data(seat)
             if not seat_name:
                 continue
-            self.profiler.observe(
-                seat_name,
-                status,
-                hand_id=hand_id,
-                street=state.street,
-                facing_bet=state.to_call > 0,
-                revealed_cards=cards,
-                board_cards=state.board_cards,
-                save=False,
-            )
+            if cards:
+                self.profiler.observe_showdown(
+                    seat_name,
+                    cards,
+                    state.board_cards,
+                    status,
+                    hand_id=hand_id,
+                    street=state.street,
+                    facing_bet=state.to_call > 0,
+                    save=False,
+                )
+            else:
+                self.profiler.observe(
+                    seat_name,
+                    status,
+                    hand_id=hand_id,
+                    street=state.street,
+                    facing_bet=state.to_call > 0,
+                    save=False,
+                )
         if self.profiler.auto_save and self.profiler.profiles != before:
             self.profiler.save()
 
@@ -697,10 +727,11 @@ class AutoPlayer:
             return {"status": "held"}
 
         _target_seat, _target_profile, bot_type, profile_info = self._profile_target(state)
+        active_opponents = active_opponent_count(state, fallback=args.opponents)
         decision = decide(
             state,
             bot_type=bot_type,
-            opponents=args.opponents,
+            opponents=active_opponents,
             iterations=self.iterations,
             rng=self.rng,
         )

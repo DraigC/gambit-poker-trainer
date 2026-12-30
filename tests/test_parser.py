@@ -540,3 +540,45 @@ def test_parse_opponents_with_revealed_svg_cards_and_card_backs() -> None:
 def test_parse_opponents_never_raises_on_malformed_snapshots() -> None:
     for junk in (None, "x", 42, [], {}, {"opponents": "nope"}, {"opponents": [None, 1, []]}):
         assert parse_opponents(junk) == []
+
+
+# ---------------------------------------------------------------------------
+# Hero live stack + SPR helpers
+# ---------------------------------------------------------------------------
+
+def test_parse_game_state_extracts_hero_stack_and_spr() -> None:
+    state = parse_game_state(_snapshot(
+        hero_stack=185.0,
+        pot_text="Pot: 44 BB",
+        pot_attr="44",
+    ))
+    assert state.hero_stack == 185.0
+    assert state.stack_bb == 185.0
+    assert state.spr == pytest.approx(185.0 / 44.0)
+    assert state.as_dict()["hero_stack"] == 185.0
+
+    # Text-only extraction (selector returns text content, numeric null).
+    text_state = parse_game_state(_snapshot(
+        hero_stack=None,
+        hero_stack_text="185 bb",
+        pot_text="Pot: 44 BB",
+        pot_attr="44",
+    ))
+    assert text_state.hero_stack == 185.0
+    assert text_state.spr == pytest.approx(185.0 / 44.0)
+
+    # Comma-formatted stack text and string numeric values.
+    assert parse_game_state(_snapshot(hero_stack=None, hero_stack_text="1,000 BB")).hero_stack == 1000.0
+    assert parse_game_state(_snapshot(hero_stack="187.5")).hero_stack == 187.5
+
+    # Bust / missing / malformed stacks collapse safely to 0 and SPR 0.
+    for override in (
+        {"hero_stack": 0},
+        {"hero_stack": None, "hero_stack_text": "0 BB"},
+        {"hero_stack": None, "hero_stack_text": ""},
+        {"hero_stack": "garbage"},
+        {"hero_stack": float("nan")},
+    ):
+        zero = parse_game_state(_snapshot(**override))
+        assert zero.hero_stack == 0.0
+        assert zero.spr == 0.0 and zero.stack_bb == 0.0
