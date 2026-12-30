@@ -59,6 +59,7 @@ REQUIRED_SELECTOR_KEYS = (
     "opponent_cards",
     "next_hand",
     "post_hand_controls",
+    "btn_see_result",
 )
 
 # Minimal built-in copy used only if bot/selectors.json is missing or corrupt.
@@ -83,6 +84,7 @@ _BUILTIN_SELECTORS: dict[str, Any] = {
     "opponent_cards": "[data-testid^='opponent-cards-'] img[src^='data:image/svg+xml'], [data-testid='opponent-cards'] img[src^='data:image/svg+xml'], .opponent-hand img[src^='data:image/svg+xml'], .opponent-hand .card, .seat.villain .card",
     "next_hand": "div[tabindex='0']:has(:text-matches(\"^Next Hand$\")), button:text-matches(\"^Next Hand$\", \"i\"), [data-testid='btn-next-hand'], [data-testid='next-hand'], button.next-hand, [data-action='next-hand']",
     "post_hand_controls": "div[tabindex='0']:has(:text-matches(\"^(?:Next Hand|Share|Review)$\")), button:text-matches(\"^(?:Next Hand|Share|Review)$\", \"i\"), [data-testid='post-hand'] [tabindex='0'], [data-testid='post-hand'] button, .post-hand button, .post-hand [tabindex='0']",
+    "btn_see_result": "button:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\")), [role='button']:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\"), [data-testid='btn-see-result'], [data-testid='see-result'], button.see-result, [data-action='see-result']",
     "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
     "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",
     "card_attributes": ["data-card", "data-value", "data-cards", "data-rank", "data-suit", "aria-label", "alt", "title", "src"],
@@ -108,6 +110,8 @@ _EXTRACT_JS = r"""
     post_hand_controls: [],
     post_hand_visible: false,
     next_hand: {found: false, visible: false, enabled: false, text: ""},
+    see_result: {found: false, visible: false, enabled: false, text: ""},
+    see_result_available: false,
     visible_buttons: []
   };
   const safeAll = (selector) => {
@@ -564,10 +568,15 @@ _EXTRACT_JS = r"""
       out.rebuy_confirm = {found: true, visible: isVisible(rebuyConfirmEl), enabled: isEnabled(rebuyConfirmEl), text: textOf(rebuyConfirmEl)};
     }
     const promptVisible = !!((out.rebuy.found && out.rebuy.visible) || (out.rebuy_confirm.found && out.rebuy_confirm.visible));
-    const stackZero = stackValue !== null && stackValue === 0;
+    const stackView = heroStackText.trim();
+    const stackKnown = stackView !== "" || (stackValue !== null && stackValue !== undefined);
+    const stackBusted = stackKnown && stackValue !== null && stackValue <= 0;
     const turnActive = !!(out.turn_indicator && out.turn_indicator.found && out.turn_indicator.visible && out.turn_indicator.active);
     out.rebuy_prompt_visible = promptVisible;
-    out.rebuy_available = !!((promptVisible || stackZero) && !turnActive);
+    // A permanent "Top Up" / "Add Chips" / "Rebuy" control must never look
+    // like a bust prompt while Hero still has chips; only a confirmed 0 stack
+    // away from an active turn can trigger auto-rebuy.
+    out.rebuy_available = !!(stackBusted && !turnActive);
 
     // -- non-hero seats + revealed face-up cards ---------------------------
     out.opponents = collectOpponents(sel.opponent_seats);
@@ -614,6 +623,33 @@ _EXTRACT_JS = r"""
         enabled: isEnabled(nextHandEl),
         text: textOf(nextHandEl)
       };
+    }
+
+    // -- "See Result" / "See Results" / "Show Result" post-fold control ----
+    const seeResultRe = /^(?:see|show)\s+results?$/i;
+    let seeResultEl = null;
+    if (sel.btn_see_result) {
+      const configured = findFirstVisible(sel.btn_see_result);
+      if (configured) {
+        const t = textOf(configured);
+        if (t && seeResultRe.test(t)) seeResultEl = configured;
+      }
+    }
+    if (!seeResultEl) {
+      for (const el of safeAll('button, [role="button"], div[tabindex="0"], span[tabindex="0"]')) {
+        if (!isVisible(el)) continue;
+        const t = textOf(el);
+        if (t && t.length <= 40 && seeResultRe.test(t)) { seeResultEl = el; break; }
+      }
+    }
+    if (seeResultEl) {
+      out.see_result = {
+        found: true,
+        visible: isVisible(seeResultEl),
+        enabled: isEnabled(seeResultEl),
+        text: textOf(seeResultEl)
+      };
+      out.see_result_available = !!(out.see_result.visible && out.see_result.enabled);
     }
 
     const actionSelectors = {fold: sel.btn_fold, check: sel.btn_check, call: sel.btn_call, raise: sel.btn_raise};

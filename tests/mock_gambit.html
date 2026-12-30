@@ -141,6 +141,7 @@
 </section>
 
 <section class="post-hand" id="post-hand-controls" data-testid="post-hand" hidden>
+  <div tabindex="0" class="post-hand-btn" data-testid="btn-see-result" data-action="see-result" id="btn-see-result" hidden><div>See Result</div></div>
   <div tabindex="0" class="post-hand-btn" data-testid="btn-next-hand" data-action="next-hand" id="btn-next-hand"><div>Next Hand</div></div>
   <div tabindex="0" class="post-hand-btn" data-testid="btn-share" id="btn-share"><div>Share</div></div>
   <div tabindex="0" class="post-hand-btn" data-testid="btn-review" id="btn-review"><div>Review</div></div>
@@ -228,6 +229,26 @@
     // Broken/sticky modal: clicking rebuy leaves the prompt open (for guard tests).
     bust_sticky: { hero: [], board: [], pot: 0, toCall: 0, turn: false, heroStack: 0, rebuyPrompt: true,
                    rebuySticky: true, buttons: { fold: false, check: false, call: false, raise: false } },
+    // Hero folded: See Result is shown first; clicking it reveals all hands and Next Hand.
+    showdown_see_result: {
+      hero: ["4s", "5d"], board: ["As", "3s", "Ah"], pot: 22, toCall: 0, turn: false,
+      heroStack: 149, seeResult: true, revealOnSeeResult: true, nextHand: false,
+      buttons: { fold: false, check: false, call: false, raise: false },
+      opponents: [
+        { name: "Isabel", status: "FOLD", cards: [], stack: 516 },
+        { name: "Pierre", status: "FOLD", cards: [], stack: 185 },
+        { name: "Nora", status: "FOLD", cards: [], stack: 324 },
+        { name: "Jimmy", status: "WINNER", cards: [], stack: 433 },
+        { name: "Luke", status: "FOLD", cards: [], stack: 171 }
+      ],
+      revealOpponents: [
+        { name: "Isabel", status: "FOLD", cards: ["5c", "Ts"], stack: 516 },
+        { name: "Pierre", status: "FOLD", cards: ["9h", "Qc"], stack: 185 },
+        { name: "Nora", status: "FOLD", cards: ["Ks", "Qd"], stack: 324 },
+        { name: "Jimmy", status: "WINNER", cards: ["2c", "Ac"], stack: 433 },
+        { name: "Luke", status: "FOLD", cards: ["8c", "7d"], stack: 171 }
+      ]
+    },
     // Showdown: Hero folded, all opponent hands revealed, Next Hand controls visible.
     showdown: {
       hero: ["4s", "5d"], board: ["As", "3s", "Ah"], pot: 22, toCall: 0, turn: false,
@@ -252,7 +273,8 @@
       btnConfirm = $("btn-raise-confirm"), lastActionEl = $("last-action"), botNameEl = $("bot-name"),
       opponentSeatsEl = $("opponent-seats"), heroStackEl = $("hero-stack"), rebuyModalEl = $("rebuy-modal"),
       btnRebuy = $("btn-rebuy"), btnRebuyConfirm = $("btn-rebuy-confirm"),
-      postHandEl = $("post-hand-controls"), btnNextHand = $("btn-next-hand");
+      postHandEl = $("post-hand-controls"), btnNextHand = $("btn-next-hand"),
+      btnSeeResult = $("btn-see-result");
 
   var state = null;
   var confirmOpen = false;
@@ -359,7 +381,8 @@
       hero: ["Ah", "Kd"], board: ["Qs", "Jh", "2c"], pot: 100, toCall: 50,
       buttons: { fold: true, check: false, call: true, raise: true },
       turn: true, raiseConfirm: false, turnIndicator: true, botName: "Calling Station",
-      heroStack: 1000, rebuyPrompt: false, rebuyConfirm: false, rebuySticky: false
+      heroStack: 1000, rebuyPrompt: false, rebuyConfirm: false, rebuySticky: false,
+      seeResult: false, revealOnSeeResult: false, nextHand: true
     }, raw || {});
     s.buttons = Object.assign({ fold: true, check: false, call: true, raise: true }, s.buttons || {});
     state = s;
@@ -407,7 +430,9 @@
 
   function renderPostHand() {
     if (!postHandEl) return;
-    postHandEl.hidden = !(state && (state.postHand || state.showdown));
+    postHandEl.hidden = !(state && (state.postHand || state.showdown || state.seeResult));
+    if (btnSeeResult) btnSeeResult.hidden = !(state && state.seeResult);
+    if (btnNextHand) btnNextHand.hidden = !(state && state.nextHand !== false);
   }
 
   function renderRebuy() {
@@ -480,10 +505,23 @@
     btnConfirm.hidden = true;
     recordAction("raise", readRaiseAmount());
   });
+  btnSeeResult.addEventListener("click", function () {
+    recordAction("see-result", null);
+    if (!state) return;
+    state.seeResult = false;
+    if (state.revealOnSeeResult) {
+      if (Array.isArray(state.revealOpponents)) state.opponents = state.revealOpponents;
+      state.nextHand = true;
+      state.postHand = true;
+      state.showdown = true;
+      renderOpponents(state);
+    }
+    renderPostHand();
+  });
   btnNextHand.addEventListener("click", function () {
     recordAction("next-hand", null);
     window.__nextHandCount += 1;
-    if (state) { state.postHand = false; state.showdown = false; }
+    if (state) { state.postHand = false; state.showdown = false; state.seeResult = false; }
     renderPostHand();
   });
 

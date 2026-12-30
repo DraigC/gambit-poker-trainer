@@ -94,21 +94,28 @@ cd /home/draig/opencode-lab/poker-trainer
   decision state is fingerprinted (`hero|board|pot|to_call`); a bounded
   `TurnGuard` guarantees the same turn is never clicked twice while the site
   is still re-rendering, even at the cost of skipping an ambiguous state.
-- **Auto-rebuy:** when the extracted DOM reports `rebuy_available` (Hero stack
-  `0` or a visible Rebuy/Top Up/Add Chips/Reload/Play Again/Buy In prompt, and
-  not currently Hero's turn), `--dry-run` logs
+- **Auto-rebuy:** `rebuy_available` is true only when Hero is actually busted
+  (`hero_stack <= 0`) and it is not currently Hero's turn. Permanent
+  Rebuy/Top Up/Add Chips/Reload/Play Again/Buy In controls are ignored while
+  Hero still has chips. When a genuine bust is detected, `--dry-run` logs
   `[REBUY] Detected bust/rebuy prompt -> would click REBUY (DRY-RUN)` and
   `--live` waits a random 1.5–3.0 s, re-checks the prompt, clicks Rebuy (plus
   `rebuy_confirm` if a confirmation modal appears), logs the incremented
   counter, and enforces a 10 s cooldown before another rebuy.
-- **Showdown / post-hand:** when `Next Hand`, `Share`, or `Review` controls are
-  visible (or revealed opponent cards appear), the bot treats the hand as
-  post-hand even if it is not Hero's turn or Hero folded earlier. It logs
-  `[SHOWDOWN] Revealed hands: Name cards (STATUS) | ...` once per hand,
-  including faded `FOLD` and `WINNER` seats, and feeds every revealed hand into
-  the profiler. `--live` waits a random 1.5–2.8 s, re-checks that `Next Hand`
-  is still present, then clicks it; `--dry-run` logs
-  `[SHOWDOWN] Would click Next Hand (DRY-RUN)` without clicking.
+- **Showdown / post-hand:** when `See Result`, `Next Hand`, `Share`, or
+  `Review` controls are visible (or revealed opponent cards appear), the bot
+  treats the hand as post-hand even if it is not Hero's turn or Hero folded
+  earlier. If `See Result` is available it is clicked first (`--live` waits
+  0.8–1.5 s; `--dry-run` logs `[SHOWDOWN] Would click See Result (DRY-RUN)`).
+  Before clicking `Next Hand`, `--live` polls up to ~4.5 s for the final board
+  and every seated opponent's hole/folded cards, or exits early once the card
+  count stabilises across two polls. It then feeds every revealed hand into the
+  profiler, logs `[SHOWDOWN] Revealed hands: Name cards (STATUS) | ...` once
+  per hand (including faded `FOLD` and `WINNER` seats), waits a random
+  1.5–2.8 s, re-checks that `Next Hand` is still present, and clicks it;
+  `--dry-run` logs `[SHOWDOWN] Would click Next Hand (DRY-RUN)` without
+  clicking. If cards never render, the bounded timeout falls back to whatever
+  was captured and still advances.
 - **Opponent profiling / auto-archetype:** every poll reads non-hero seats
   (`seat_name`, action status `FOLD`/`CHECK`/`CALL`/`BET`/`RAISE`/`ALL-IN`/`WINNER`,
   and all face-up opponent cards decoded from child Gambit SVG faces, including
@@ -184,7 +191,7 @@ Built on `engine.equity.monte_carlo_equity(..., iterations=2500)` +
 
 | File | Role |
 | --- | --- |
-| `bot/selectors.json` | Configurable selectors (`turn_indicator`, `hero_cards`, `board_cards`, `pot_amount`, `to_call_amount`, `btn_fold/check/call/raise`, `raise_input`, `raise_confirm`, `btn_rebuy`, `rebuy_confirm`, `hero_stack`, `opponent_seats`): Gambit Play Bots `data-testid`/`aria-label`/Pressable action labels first, generic mock-matching fallbacks after. Button selectors use Playwright `:has(:text-matches(...))` for dynamic `Bet:`/`Raise:`/`Call:`/`All-In:` labels and case-insensitive rebuy text matching |
+| `bot/selectors.json` | Configurable selectors (`turn_indicator`, `hero_cards`, `board_cards`, `pot_amount`, `to_call_amount`, `btn_fold/check/call/raise`, `raise_input`, `raise_confirm`, `btn_rebuy`, `rebuy_confirm`, `hero_stack`, `opponent_seats`, `next_hand`, `post_hand_controls`, `btn_see_result`): Gambit Play Bots `data-testid`/`aria-label`/Pressable action labels first, generic mock-matching fallbacks after. Button selectors use Playwright `:has(:text-matches(...))` for dynamic `Bet:`/`Raise:`/`Call:`/`All-In:` labels and case-insensitive rebuy text matching |
 | `bot/browser.py` | Persistent headed Brave context (`./brave_profile`, auto-detected Brave or `--browser-path`), URL normalisation, in-page snapshot extraction (SVG face `src`s, role=img `aria-label` pot, hero-seat `ACTION` pill, exact action-label filtering, hero stack / `rebuy_available`, non-hero seat names/statuses/revealed SVG cards via selector + Gambit `seat-stack` heuristic), looping `--inspect` capture |
 | `bot/parser.py` | Pure DOM → `GameState` parser: Gambit unlabelled SVG face cards decoded via a 52-entry SHA-1 table (`parse_svg_card`), cards from text/alt/aria-label/data-card/CSS classes (`A♠`, `Ah`, `ace_of_spades`, `10d`), opponent seats (`parse_opponents`) with status normalisation and revealed-card decoding, odometer-pot protection, `Call: N` to-call derivation, currency/BB-stripped numbers, turn detection, available buttons, duplicate/street validation, `turn_fingerprint` |
 | `bot/decision.py` | Bridges parsed state to `engine/` and maps verdict + exploit cell to a safe, button-validated action |

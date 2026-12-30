@@ -287,7 +287,7 @@ def test_stab_only_fires_when_checked_to() -> None:
 # Button availability + fallbacks
 # ---------------------------------------------------------------------------
 
-def test_raise_falls_back_raise_to_call_to_check_to_fold() -> None:
+def test_raise_falls_back_raise_to_call_to_check_but_never_folds() -> None:
     # raise missing -> call
     d = decide_fixed(*FLOP, ["fold", "call"], bot="calling_station")
     assert d["intent"] == "raise" and d["action"] == "call" and d["amount"] is None
@@ -295,15 +295,16 @@ def test_raise_falls_back_raise_to_call_to_check_to_fold() -> None:
     # raise + call missing, checked to -> check
     d = decide_fixed(*TURN_FREE, ["fold", "check"], bot="calling_station")
     assert d["intent"] == "raise" and d["action"] == "check" and d["amount"] is None
-    # raise + call + check missing, facing a bet -> fold
+    # raise + call + check missing, facing a bet -> safe no-op, never fold
     d = decide_fixed(*FLOP, ["fold"], bot="calling_station")
-    assert d["intent"] == "raise" and d["action"] == "fold" and d["amount"] is None
+    assert d["intent"] == "raise" and d["action"] == "none" and d["amount"] is None
+    assert any("no safe action available" in n for n in d["notes"])
     # nothing available -> none
     d = decide_fixed(*FLOP, [], bot="calling_station")
     assert d["action"] == "none" and d["amount"] is None
-    # call intent without a call button, facing a bet -> fold
+    # call/check intent without a call button, facing a bet -> safe no-op
     d = decide_fixed(*FLOP, ["fold", "raise"], bot="lag")
-    assert d["intent"] == "check" and d["action"] == "fold"
+    assert d["intent"] == "check" and d["action"] == "none"
 
 
 def test_chosen_action_is_always_available() -> None:
@@ -618,3 +619,38 @@ def test_raise_sizes_clamp_to_hero_stack_and_shove_near_all_in() -> None:
     )
     assert d["action"] == "raise" and d["amount"] == 20.0
     assert any("all-in shove" in n for n in d["notes"])
+
+
+def test_a5s_call_intent_missing_call_button_returns_wait_not_fold() -> None:
+    # Playable suited ace in an unopened/limped pot: call button temporarily
+    # unavailable must yield a safe no-op (wait/re-poll), never fold.
+    state = GameState(
+        hero_cards=["As", "5s"], board_cards=[], pot=6.0, to_call=2.0,
+        available_buttons=["fold", "raise"], turn_indicator_active=True, is_hero_turn=True,
+        street="Preflop", fingerprint="a5s-missing-call", hero_stack=200.0, big_blind=2.0,
+    )
+    d = decide(
+        state, bot_type="calling_station", opponents=5, iterations=2500, rng=random.Random(7),
+    )
+    assert d["intent"] == "call"
+    assert d["action"] == "none", (d["action"], d["notes"])
+    assert d["action"] != "fold"
+    assert any("no safe action available for intent 'call'" in n for n in d["notes"])
+
+
+def test_qjs_plus_ev_preflop_does_not_fold_in_weak_bucket() -> None:
+    # Raw multiway equity is in the <35% Weak bucket, but the call is +EV;
+    # QJs must stay in rather than folding off the raw-equity bucket.
+    state = GameState(
+        hero_cards=["Qs", "Js"], board_cards=[], pot=24.0, to_call=4.0,
+        available_buttons=list(ALL_BUTTONS), turn_indicator_active=True, is_hero_turn=True,
+        street="Preflop", fingerprint="qjs-plus-ev", hero_stack=200.0, big_blind=2.0,
+    )
+    d = decide(
+        state, bot_type="calling_station", opponents=5, iterations=2500, rng=random.Random(7),
+    )
+    assert d["verdict"] == "+EV Call" and d["ev_bb"] > 0
+    assert d["tier"] == "weak"
+    assert d["action"] != "fold", (d["action"], d["notes"])
+    assert d["action"] == "call" and d["intent"] == "call"
+    assert any("+EV call" in n for n in d["notes"])

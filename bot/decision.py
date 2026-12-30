@@ -18,8 +18,10 @@ Mapping rules
 * A free check (``to_call == 0``) is never folded: if the fold button is the
   only one present the bot returns ``action="none"`` and simply does not act.
 * The returned action is always one of ``available_buttons`` (or ``"none"``
-  when no safe action exists).  Raise falls back raise -> call -> check ->
-  fold.
+  when no safe action exists).  Intended raises fall back raise -> call ->
+  check and intended calls fall back call -> check, never to fold; if the
+  needed buttons are temporarily missing the bot returns ``"none"`` and waits
+  for the next poll instead of folding a playable/+EV hand.
 * Raise size = midpoint of the playbook's pot-percentage range times the pot,
   clamped to ``[max(1.0, to_call), max(that, 1.5 * pot)]`` and to the hero's
   live stack, rounded to 0.1.  Raises at >= 75% of the stack are rounded up to
@@ -100,11 +102,13 @@ _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 
 # Which actions the bot may take for each intent, in order of preference.
 _FALLBACK_CHAINS: dict[str, tuple[str, ...]] = {
-    "raise": ("raise", "call", "check", "fold"),
-    "call": ("call", "check", "fold"),
-    "check": ("check", "call", "fold"),
+    # Never fall back to folding an intended call/raise/check line: if the
+    # needed button is temporarily missing the safe action is a no-op wait.
+    "raise": ("raise", "call", "check"),
+    "call": ("call", "check"),
+    "check": ("check", "call"),
     "fold": ("fold",),
-    "none": ("check", "call", "fold"),
+    "none": ("check", "call"),
 }
 
 # Phrases that mark a raise as value-driven (never a bluff).  "Open-Raise for
@@ -704,21 +708,33 @@ def decide(
                 )
         elif is_playable_preflop_hand(hand_info):
             if intent == "fold" or (to_call > 0 and intent == "check"):
-                if to_call > 0 and "call" in buttons:
-                    intent = "call"
-                    notes.append(
-                        f"playable preflop hand {code} calls/limps instead of folding on raw multiway equity"
-                    )
-                elif intent == "fold" and "call" in buttons:
+                if to_call > 0:
                     intent = "call"
                     notes.append(
                         f"playable preflop hand {code} calls/iso-raises instead of folding on raw multiway equity"
                     )
-                elif intent == "fold" and "check" in buttons:
+                else:
                     intent = "check"
                     notes.append(
                         f"playable preflop hand {code} checks instead of folding on raw multiway equity"
                     )
+
+    # A playable hand with a positive call expectation must not be folded just
+    # because raw 6-way equity lands in the <35% "Weak" bucket (e.g. QJs/KQo).
+    if (
+        not force_fold_reason
+        and not short_push
+        and street == "Preflop"
+        and intent == "fold"
+        and verdict in ("+EV Call", "Marginal Call")
+        and ev > 0
+        and is_playable_preflop_hand(hand_info)
+    ):
+        intent = "call"
+        notes.append(
+            f"playable preflop hand {hand_info.get('code') or 'hand'} stays in with +EV call "
+            "(raw multiway equity bucket ignored)"
+        )
 
     if (
         not commit_allin
@@ -742,6 +758,8 @@ def decide(
     if chosen is None:
         chosen = ACTION_NONE
         notes.append(f"no safe action available for intent '{intent}' (buttons: {buttons or 'none'})")
+        if to_call <= 0 and "fold" in buttons:
+            notes.append("free check but no check button present; refusing to fold")
     elif chosen != intent and not free_fold_guard:
         if intent == "raise" and chosen == "call":
             notes.append("raise button unavailable -> call")

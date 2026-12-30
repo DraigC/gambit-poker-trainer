@@ -55,6 +55,8 @@ MIN_POLL_MS = 50
 DEFAULT_BIG_BLIND = 2.0  # Gambit $1/$2 tables
 HUMAN_DELAY_RANGE = (1.2, 2.8)  # seconds, per the spec
 SHOWDOWN_DELAY_RANGE = (1.5, 2.8)  # seconds before auto-clicking Next Hand
+SEE_RESULT_DELAY_RANGE = (0.8, 1.5)  # seconds before clicking See Result
+REVEAL_WAIT_TIMEOUT_S = 4.5  # max seconds to wait for full showdown reveal
 DEFAULT_MAX_REBUYS = 10
 REBUY_DELAY_RANGE = (1.5, 3.0)  # seconds, per the rebuy spec
 REBUY_COOLDOWN_S = 10.0
@@ -248,6 +250,12 @@ class HudPrinter:
     def showdown(self, hands_text: str) -> None:
         self.emit(self.paint(f"[SHOWDOWN] Revealed hands: {hands_text}", "cyan", "bold"))
 
+    def showdown_see_result_dry_run(self) -> None:
+        self.emit(self.paint("[SHOWDOWN] Would click See Result (DRY-RUN)", "yellow", "bold"))
+
+    def see_result_acted(self) -> None:
+        self.emit(self.paint("[SHOWDOWN] clicked See Result", "green", "bold"))
+
     def showdown_next_hand_dry_run(self) -> None:
         self.emit(self.paint("[SHOWDOWN] Would click Next Hand (DRY-RUN)", "yellow", "bold"))
 
@@ -381,6 +389,14 @@ def execute_rebuy(page: Any, selectors: Mapping[str, Any], pointer: HumanPointer
     return True
 
 
+def execute_see_result(page: Any, selectors: Mapping[str, Any], pointer: HumanPointer) -> bool:
+    """Click the post-fold ``See Result`` control. Never raises."""
+    target = _first_actionable(page, str(selectors.get("btn_see_result") or ""))
+    if target is None:
+        return False
+    return pointer.click(target)
+
+
 def execute_next_hand(page: Any, selectors: Mapping[str, Any], pointer: HumanPointer) -> bool:
     """Click the post-hand ``Next Hand`` control. Never raises."""
     target = _first_actionable(page, str(selectors.get("next_hand") or ""))
@@ -509,6 +525,7 @@ class AutoPlayer:
             bb = DEFAULT_BIG_BLIND
         self.big_blind = bb
         self._showdown_log_guard = TurnGuard()
+        self._see_result_guard = TurnGuard()
         self._next_hand_guard = TurnGuard()
 
     # -- opponent profiling ------------------------------------------------
@@ -527,10 +544,136 @@ class AutoPlayer:
             parts.append(text)
         return " | ".join(parts)
 
+    def _reveal_signature(self, state: GameState) -> tuple[Any, ...]:
+        """Stable signature of visible board + opponent revealed cards."""
+        seats = tuple(
+            (name, status, tuple(cards))
+            for name, status, cards in (self._seat_data(seat) for seat in state.opponents)
+            if name
+        )
+        return (tuple(state.board_cards), seats)
+
+    def _all_revealed(self, state: GameState) -> bool:
+        """True when final board + every seated opponent's hole cards are visible."""
+        seats = [
+            cards for name, _status, cards in (self._seat_data(seat) for seat in state.opponents)
+            if name
+        ]
+        if not seats:
+            return True
+        return all(len(cards) >= 2 for cards in seats) and len(state.board_cards) >= 3
+
+    def _wait_for_reveal(self, state: GameState) -> tuple[GameState, bool]:
+        """Poll briefly until all showdown cards render or the count stabilises.
+
+        Returns ``(latest_state, interrupted)``.  Bounded by
+        ``REVEAL_WAIT_TIMEOUT_S`` so a mucked/missing hand can never stall the
+        auto-player forever.
+        """
+        latest = state
+        if self._all_revealed(latest):
+            return latest, False
+        timeout = max(0.0, float(REVEAL_WAIT_TIMEOUT_S))
+        deadline = time.monotonic() + timeout
+        poll_s = max(0.05, min(float(self.poll_s), 0.5))
+        max_polls = max(1, int(math.ceil(timeout / poll_s)) + 1)
+        prev_sig = self._reveal_signature(latest)
+        polls = 0
+        while polls < max_polls:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not self._sleep(min(poll_s, remaining)):
+                return latest, True
+            polls += 1
+            try:
+                raw = browser_mod.extract_snapshot(self.page, self.selectors)
+            except Exception:  # noqa: BLE001 - transient DOM re-read failure
+                raw = None
+            if isinstance(raw, dict) and not raw.get("_error"):
+                candidate = self._parse_state(raw)
+                if candidate.opponents or candidate.board_cards:
+                    latest = candidate
+            sig = self._reveal_signature(latest)
+            if self._all_revealed(latest):
+                return latest, False
+            opp_card_count = sum(
+                len(cards) for _n, _s, cards in (self._seat_data(seat) for seat in latest.opponents)
+            )
+            if sig == prev_sig and opp_card_count > 0:
+                # Opponent card count stabilised across two consecutive polls
+                # (partial reveal or mucked hand): proceed with what the DOM shows.
+                return latest, False
+            prev_sig = sig
+        self.printer.info(
+            f"showdown reveal wait timed out after {timeout:.1f}s; using revealed cards captured so far"
+        )
+        return latest, False
+
     def _handle_post_hand(self, state: GameState) -> dict[str, Any] | None:
-        """Log showdown reveals once per hand and auto-click Next Hand."""
+        """See Result -> wait for full reveal -> profile -> Next Hand."""
         hand_id = self._hand_id_for_state(state)
         live = bool(self.args.live)
+
+        # 1. After Hero folds, click "See Result" before waiting/Next Hand.
+        if state.see_result_available and not self._see_result_guard.seen(hand_id):
+            if not live:
+                self.printer.showdown_see_result_dry_run()
+                self._see_result_guard.mark(hand_id)
+                if getattr(self.args, "json_out", False):
+                    self.printer.json_line({
+                        "mode": "dry-run",
+                        "event": "see_result",
+                        "hand_id": hand_id,
+                        "clicked": False,
+                    })
+                return {"status": "see_result_dry_run", "hand_id": hand_id}
+            delay = self.rng.uniform(*SEE_RESULT_DELAY_RANGE)
+            self.printer.status(f"post-hand See Result available; waiting {delay:.2f}s before clicking")
+            if not self._sleep(delay):
+                self.printer.info("interrupted during See Result delay; no click performed")
+                return {"status": "interrupted"}
+            try:
+                raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
+            except Exception:  # noqa: BLE001
+                raw2 = None
+            state2 = self._parse_state(raw2) if isinstance(raw2, dict) and not raw2.get("_error") else None
+            if state2 is None:
+                self.printer.warn("table read failed during See Result delay; aborting click")
+                return {"status": "changed"}
+            state = state2
+            if state.see_result_available:
+                assert self.pointer is not None
+                if not execute_see_result(self.page, self.selectors, self.pointer):
+                    self.printer.warn("[SHOWDOWN] could not click See Result; retrying next poll")
+                    return {"status": "see_result_click_failed"}
+                self._see_result_guard.mark(hand_id)
+                self.printer.reset_status()
+                self.printer.see_result_acted()
+                if getattr(self.args, "json_out", False):
+                    self.printer.json_line({
+                        "mode": "live",
+                        "event": "see_result",
+                        "hand_id": hand_id,
+                        "clicked": True,
+                    })
+                # Refresh immediately so post-click card rendering is picked up.
+                try:
+                    raw_after = browser_mod.extract_snapshot(self.page, self.selectors)
+                except Exception:  # noqa: BLE001
+                    raw_after = None
+                if isinstance(raw_after, dict) and not raw_after.get("_error"):
+                    state = self._parse_state(raw_after)
+
+        # 2. Wait for the final board + all seated opponents' hole cards.
+        if live:
+            state, interrupted = self._wait_for_reveal(state)
+            if interrupted:
+                self.printer.info("interrupted during showdown reveal wait; no Next Hand click performed")
+                return {"status": "interrupted"}
+
+        # 3. Feed the completed reveal into the persistent profiler + log once.
+        self._observe_opponents(state)
         revealed = self._format_showdown_hands(state)
         if revealed and not self._showdown_log_guard.seen(hand_id):
             self.printer.showdown(revealed)
@@ -566,11 +709,16 @@ class AutoPlayer:
             self.printer.info("interrupted during post-hand delay; no Next Hand click performed")
             return {"status": "interrupted"}
 
-        raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
+        try:
+            raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
+        except Exception:  # noqa: BLE001
+            raw2 = None
         if not isinstance(raw2, dict) or raw2.get("_error"):
             self.printer.warn("table read failed during post-hand delay; aborting Next Hand click")
             return {"status": "changed"}
         state2 = self._parse_state(raw2)
+        if state2.opponents:
+            self._observe_opponents(state2)
         if not state2.post_hand or not state2.next_hand_available:
             self.printer.warn("Next Hand control disappeared during delay; aborting click")
             return {"status": "changed"}
@@ -789,7 +937,11 @@ class AutoPlayer:
         # Re-verify after the delay: never click if the prompt vanished or the
         # hand resumed while we were waiting.
         raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
-        if not isinstance(raw2, dict) or raw2.get("_error") or not raw2.get("rebuy_available"):
+        if not isinstance(raw2, dict) or raw2.get("_error"):
+            self.printer.warn("rebuy prompt disappeared during delay; aborting rebuy click")
+            return {"status": "changed"}
+        state2 = self._parse_state(raw2)
+        if not state2.rebuy_available:
             self.printer.warn("rebuy prompt disappeared during delay; aborting rebuy click")
             return {"status": "changed"}
 
@@ -818,16 +970,17 @@ class AutoPlayer:
             self.printer.status(f"DOM read issue ({err}); retrying")
             return {"status": "error"}
 
-        if raw.get("rebuy_available"):
+        state = self._parse_state(raw)
+        if state.rebuy_available:
             return self._handle_rebuy(raw)
         self._rebuy_dry_run_logged = False
 
-        state = self._parse_state(raw)
-        self._observe_opponents(state)
         if state.post_hand:
             post_result = self._handle_post_hand(state)
             if post_result is not None:
                 return post_result
+        else:
+            self._observe_opponents(state)
         if not state.is_hero_turn:
             self.printer.status(
                 f"waiting for hero turn (indicator={state.turn_indicator_active}, "
@@ -954,7 +1107,7 @@ class AutoPlayer:
                             result = {"status": "error"}
                         if bool(args.once) and result.get("status") in (
                             "decided", "acted", "rebuy_dry_run", "rebuy_acted", "rebuy_limit", "rebuy_disabled",
-                            "showdown_dry_run", "next_hand_acted",
+                            "see_result_dry_run", "showdown_dry_run", "next_hand_acted",
                         ):
                             break
                         wait = self.poll_s - (time.monotonic() - cycle_start)

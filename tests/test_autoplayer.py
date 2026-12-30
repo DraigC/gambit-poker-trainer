@@ -37,6 +37,7 @@ SELECTORS = {
     "raise_input": "#amount",
     "raise_confirm": "#confirm",
     "next_hand": "#next-hand",
+    "btn_see_result": "#see-result",
 }
 REBUY_SELECTORS = dict(SELECTORS, btn_rebuy="#rebuy", rebuy_confirm="#rebuy-confirm")
 
@@ -509,7 +510,10 @@ def test_autoplayer_poll_interval_is_clamped_and_signals_restore() -> None:
 # ---------------------------------------------------------------------------
 
 def _rebuy_player(args_list: list[str], stream: io.StringIO, monkeypatch) -> tuple[AutoPlayer, FakePage, FakeLocator]:
-    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", lambda page, sel: {"rebuy_available": True})
+    monkeypatch.setattr(
+        autoplayer_mod.browser_mod, "extract_snapshot",
+        lambda page, sel: {"rebuy_available": True, "hero_stack": 0},
+    )
     args = build_parser().parse_args(args_list)
     player = AutoPlayer(args, selectors=REBUY_SELECTORS, printer=HudPrinter(color=False, stream=stream))
     rebuy = FakeLocator("rebuy", box=(10, 20, 100, 40))
@@ -956,3 +960,227 @@ def test_big_blind_flag_defaults_to_two_and_threads_into_stack_bb(monkeypatch) -
     assert state.big_blind == 5.0
     assert state.stack_bb == 20.0
 
+
+
+# ---------------------------------------------------------------------------
+# Post-hand See Result -> full reveal -> profiler -> Next Hand sequence
+# ---------------------------------------------------------------------------
+
+def _post_hand_reveal_snapshot(opponents, *, see_result=False, next_hand=True) -> dict:
+    snap = _player_snapshot(
+        opponents,
+        hero=("4s", "5d"),
+        board=("As", "3s", "Ah"),
+        pot=22, to_call=0, buttons=(), turn=False,
+        street_text="Showdown",
+    )
+    snap["see_result_available"] = see_result
+    snap["see_result"] = {
+        "found": see_result, "visible": see_result, "enabled": see_result,
+        "text": "See Result" if see_result else "",
+    }
+    if next_hand:
+        snap["post_hand_controls"] = [
+            {"text": "Next Hand", "visible": True, "enabled": True},
+            {"text": "Share", "visible": True, "enabled": True},
+            {"text": "Review", "visible": True, "enabled": True},
+        ]
+        snap["next_hand"] = {"found": True, "visible": True, "enabled": True, "text": "Next Hand"}
+        snap["post_hand_visible"] = True
+    return snap
+
+
+def test_autoplayer_see_result_reveal_profiles_then_clicks_next_hand(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    stream = io.StringIO()
+    stage = {"n": 0, "clicks": [], "next_stage": None, "profiler_at_next": None}
+
+    def opponents(cards_map):
+        return [
+            (name, status, cards_map.get(name, []))
+            for name, status in (
+                ("Isabel", "FOLD"), ("Pierre", "FOLD"), ("Nora", "FOLD"),
+                ("Jimmy", "WINNER"), ("Luke", "FOLD"),
+            )
+        ]
+
+    full_cards = {
+        "Isabel": ["5c", "Ts"], "Pierre": ["9h", "Qc"], "Nora": ["Ks", "Qd"],
+        "Jimmy": ["2c", "Ac"], "Luke": ["8c", "7d"],
+    }
+    partial_cards = {"Isabel": ["5c", "Ts"], "Jimmy": ["2c", "Ac"]}
+
+    def extract(page, sel):
+        n = stage["n"]
+        if n == 0:
+            return _post_hand_reveal_snapshot(opponents({}), see_result=True, next_hand=True)
+        if n == 1:
+            return _post_hand_reveal_snapshot(opponents(partial_cards), see_result=False, next_hand=True)
+        return _post_hand_reveal_snapshot(opponents(full_cards), see_result=False, next_hand=True)
+
+    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", extract)
+    args = build_parser().parse_args(["--live", "--profiles-path", str(path), "--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    see_btn = FakeLocator("see-result", box=(10, 20, 100, 40))
+    next_btn = FakeLocator("next-hand", box=(300, 20, 100, 40))
+
+    def on_click(x, y):
+        if 10 <= x <= 110 and 20 <= y <= 60:
+            stage["clicks"].append("see_result")
+            stage["n"] = 1
+        elif 300 <= x <= 400 and 20 <= y <= 60:
+            stage["clicks"].append("next_hand")
+            stage["next_stage"] = stage["n"]
+            stage["profiler_at_next"] = profiler.get("Jimmy")
+
+    page = FakePage({"#see-result": [see_btn], "#next-hand": [next_btn]}, on_click=on_click)
+    player.page = page
+    player.pointer = HumanPointer(page, random.Random(1))
+
+    def fake_sleep(seconds):
+        # The first reveal poll advances the fake DOM from partial to full.
+        if stage["n"] == 1:
+            stage["n"] = 2
+        return True
+
+    player._sleep = fake_sleep  # type: ignore[method-assign]
+    result = player._cycle()
+
+    assert result["status"] == "next_hand_acted"
+    assert stage["clicks"] == ["see_result", "next_hand"]
+    # Next Hand was clicked only after full cards were rendered.
+    assert stage["next_stage"] == 2
+    assert stage["profiler_at_next"]["revealed_hands_count"] == 1
+    out = stream.getvalue()
+    assert "[SHOWDOWN] clicked See Result" in out
+    assert "[SHOWDOWN] Revealed hands:" in out
+    for expected in (
+        "Isabel 5c Ts (FOLD)", "Pierre 9h Qc (FOLD)", "Nora Ks Qd (FOLD)",
+        "Jimmy 2c Ac (WINNER)", "Luke 8c 7d (FOLD)",
+    ):
+        assert expected in out
+    assert "[SHOWDOWN] clicked Next Hand" in out
+    reloaded = BotProfiler(path)
+    for name in ("Isabel", "Pierre", "Nora", "Jimmy", "Luke"):
+        assert reloaded.get(name)["revealed_hands_count"] == 1, name
+
+
+def test_autoplayer_see_result_timeout_fallback_still_clicks_next_hand(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    stream = io.StringIO()
+    monkeypatch.setattr(autoplayer_mod, "REVEAL_WAIT_TIMEOUT_S", 0.2)
+    stage = {"n": 0, "clicks": [], "extracts": 0}
+
+    hidden = [
+        ("Isabel", "FOLD", []), ("Pierre", "FOLD", []), ("Nora", "FOLD", []),
+        ("Jimmy", "WINNER", []), ("Luke", "FOLD", []),
+    ]
+
+    def extract(page, sel):
+        stage["extracts"] += 1
+        if stage["n"] == 0:
+            return _post_hand_reveal_snapshot(hidden, see_result=True, next_hand=True)
+        # Cards never appear at all: card count stays zero so the bounded
+        # reveal timeout must expire before Next Hand is clicked.
+        return _post_hand_reveal_snapshot(hidden, see_result=False, next_hand=True)
+
+    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", extract)
+    args = build_parser().parse_args(["--live", "--profiles-path", str(path), "--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    see_btn = FakeLocator("see-result", box=(10, 20, 100, 40))
+    next_btn = FakeLocator("next-hand", box=(300, 20, 100, 40))
+
+    def on_click(x, y):
+        if 10 <= x <= 110 and 20 <= y <= 60:
+            stage["clicks"].append("see_result")
+            stage["n"] = 1
+        elif 300 <= x <= 400 and 20 <= y <= 60:
+            stage["clicks"].append("next_hand")
+
+    page = FakePage({"#see-result": [see_btn], "#next-hand": [next_btn]}, on_click=on_click)
+    player.page = page
+    player.pointer = HumanPointer(page, random.Random(1))
+    # Advance fake time on each sleep so the bounded reveal timeout expires.
+    fake_now = {"t": 0.0}
+    monkeypatch.setattr(autoplayer_mod.time, "monotonic", lambda: fake_now["t"])
+
+    def fake_sleep(seconds):
+        fake_now["t"] += max(0.0, float(seconds))
+        return True
+
+    player._sleep = fake_sleep  # type: ignore[method-assign]
+    result = player._cycle()
+
+    assert result["status"] == "next_hand_acted"
+    assert stage["clicks"] == ["see_result", "next_hand"]
+    assert stage["extracts"] >= 3  # polled repeatedly before giving up
+    out = stream.getvalue()
+    assert "showdown reveal wait timed out" in out
+    assert "[SHOWDOWN] clicked Next Hand" in out
+
+
+def test_autoplayer_see_result_advances_when_card_count_stabilizes(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    stream = io.StringIO()
+    monkeypatch.setattr(autoplayer_mod, "REVEAL_WAIT_TIMEOUT_S", 5.0)
+    stage = {"n": 0, "clicks": [], "extracts": 0}
+    partial = [
+        ("Isabel", "FOLD", ["5c", "Ts"]), ("Pierre", "FOLD", []), ("Nora", "FOLD", []),
+        ("Jimmy", "WINNER", []), ("Luke", "FOLD", []),
+    ]
+
+    def extract(page, sel):
+        stage["extracts"] += 1
+        if stage["n"] == 0:
+            return _post_hand_reveal_snapshot(
+                [(n, s, []) for n, s, _ in partial], see_result=True, next_hand=True,
+            )
+        return _post_hand_reveal_snapshot(partial, see_result=False, next_hand=True)
+
+    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", extract)
+    args = build_parser().parse_args(["--live", "--profiles-path", str(path), "--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    see_btn = FakeLocator("see-result", box=(10, 20, 100, 40))
+    next_btn = FakeLocator("next-hand", box=(300, 20, 100, 40))
+
+    def on_click(x, y):
+        if 10 <= x <= 110 and 20 <= y <= 60:
+            stage["clicks"].append("see_result")
+            stage["n"] = 1
+        elif 300 <= x <= 400 and 20 <= y <= 60:
+            stage["clicks"].append("next_hand")
+
+    page = FakePage({"#see-result": [see_btn], "#next-hand": [next_btn]}, on_click=on_click)
+    player.page = page
+    player.pointer = HumanPointer(page, random.Random(1))
+    fake_now = {"t": 0.0}
+    monkeypatch.setattr(autoplayer_mod.time, "monotonic", lambda: fake_now["t"])
+
+    def fake_sleep(seconds):
+        fake_now["t"] += max(0.0, float(seconds))
+        return True
+
+    player._sleep = fake_sleep  # type: ignore[method-assign]
+    result = player._cycle()
+
+    assert result["status"] == "next_hand_acted"
+    assert stage["clicks"] == ["see_result", "next_hand"]
+    # Stabilised partial reveal exits after one confirm poll, not the full 5 s timeout.
+    assert stage["extracts"] <= 6
+    out = stream.getvalue()
+    assert "showdown reveal wait timed out" not in out
+    assert "[SHOWDOWN] Revealed hands: Isabel 5c Ts (FOLD)" in out
+    assert "[SHOWDOWN] clicked Next Hand" in out
+    assert profiler.get("Isabel")["revealed_hands_count"] == 1

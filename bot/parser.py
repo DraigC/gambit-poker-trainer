@@ -540,6 +540,9 @@ class GameState:
     post_hand: bool = False
     showdown: bool = False
     next_hand_available: bool = False
+    see_result_available: bool = False
+    rebuy_prompt_visible: bool = False
+    rebuy_available: bool = False
 
     @property
     def valid(self) -> bool:
@@ -578,6 +581,9 @@ class GameState:
             "post_hand": self.post_hand,
             "showdown": self.showdown,
             "next_hand_available": self.next_hand_available,
+            "see_result_available": self.see_result_available,
+            "rebuy_prompt_visible": self.rebuy_prompt_visible,
+            "rebuy_available": self.rebuy_available,
             "available_buttons": list(self.available_buttons),
             "turn_indicator_active": self.turn_indicator_active,
             "is_hero_turn": self.is_hero_turn,
@@ -779,20 +785,25 @@ def parse_game_state(
 
     # -- hero stack -------------------------------------------------------
     hero_stack = 0.0
+    hero_stack_known = False
     raw_stack = snap.get("hero_stack")
     if isinstance(raw_stack, str):
-        hero_stack = parse_number(raw_stack, default=0.0, non_negative=True)
+        if raw_stack.strip():
+            hero_stack = parse_number(raw_stack, default=0.0, non_negative=True)
+            hero_stack_known = True
     elif isinstance(raw_stack, (int, float)) and not isinstance(raw_stack, bool):
         try:
             candidate = float(raw_stack)
             if math.isfinite(candidate) and candidate >= 0.0:
                 hero_stack = candidate
+                hero_stack_known = True
         except (TypeError, ValueError):
             hero_stack = 0.0
-    if hero_stack <= 0.0:
+    if not hero_stack_known:
         stack_text = snap.get("hero_stack_text")
         if isinstance(stack_text, str) and stack_text.strip():
             hero_stack = parse_number(stack_text, default=0.0, non_negative=True)
+            hero_stack_known = True
 
     # -- turn indicator ---------------------------------------------------
     turn_info = snap.get("turn_indicator")
@@ -808,6 +819,24 @@ def parse_game_state(
         indicator_active = bool(visible and active)
 
     is_hero_turn = (indicator_active and bool(available)) if indicator_found else bool(available)
+
+    # -- rebuy prompt gating: only when actually busted and not acting ----
+    raw_prompt = snap.get("rebuy_prompt_visible")
+    if isinstance(raw_prompt, Mapping):
+        rebuy_prompt_visible = _flag(raw_prompt, "visible", True)
+    else:
+        rebuy_prompt_visible = bool(raw_prompt)
+    raw_rebuy = snap.get("rebuy")
+    if isinstance(raw_rebuy, Mapping) and _button_available(raw_rebuy):
+        rebuy_prompt_visible = True
+    # Never treat a permanent Top Up / Add Chips / Rebuy control as a bust
+    # prompt while Hero still has chips; require a known stack <= 0 and no turn.
+    stack_busted = hero_stack_known and hero_stack <= 0.0
+    rebuy_available = bool(
+        stack_busted
+        and not is_hero_turn
+        and (bool(snap.get("rebuy_available")) or rebuy_prompt_visible)
+    )
 
     # -- post-hand / showdown controls + revealed cards -------------------
     opponents = parse_opponents(snap)
@@ -843,8 +872,28 @@ def parse_game_state(
     if "next hand" in control_texts:
         next_hand_available = True
 
+    see_result_available = False
+    raw_see = snap.get("see_result")
+    if isinstance(raw_see, Mapping):
+        if _flag(raw_see, "found", True):
+            see_text = _info_text(raw_see).strip().lower()
+            if (
+                _flag(raw_see, "visible", True)
+                and _flag(raw_see, "enabled", True)
+                and (not see_text or re.fullmatch(r"(?:see|show)\s+results?", see_text))
+            ):
+                see_result_available = True
+    if bool(snap.get("see_result_available")):
+        see_result_available = True
+    # visible_buttons fallback (native buttons may expose See Result text)
+    for candidate in visible_list:
+        if _button_available(candidate):
+            if re.fullmatch(r"(?:see|show)\s+results?", _info_text(candidate).strip(), re.I):
+                see_result_available = True
+                break
+
     showdown_revealed = any(seat.revealed_cards for seat in opponents)
-    post_hand = bool(control_texts or next_hand_available or showdown_revealed)
+    post_hand = bool(control_texts or next_hand_available or see_result_available or showdown_revealed)
     showdown = post_hand
 
     try:
@@ -871,4 +920,7 @@ def parse_game_state(
         post_hand=post_hand,
         showdown=showdown,
         next_hand_available=next_hand_available,
+        see_result_available=see_result_available,
+        rebuy_prompt_visible=rebuy_prompt_visible,
+        rebuy_available=rebuy_available,
     )

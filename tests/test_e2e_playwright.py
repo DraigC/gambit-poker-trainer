@@ -165,6 +165,23 @@ def test_rebuy_modal_detection_selectors_and_turn_guard(mock_server: MockGambitS
         snap_flop = browser_mod.extract_snapshot(page, selectors)
         assert snap_flop["rebuy_available"] is False and snap_flop["hero_stack"] == 1000
 
+        # A persistent Top Up / Rebuy control must be ignored while Hero has chips,
+        # even with no active turn indicator.
+        page.evaluate(
+            """() => window.__mock.set({
+                hero: ['Ah', 'Kd'], board: [], pot: 30, toCall: 0,
+                turn: false, heroStack: 1000, rebuyPrompt: true,
+                buttons: {fold: false, check: false, call: false, raise: false}
+            })"""
+        )
+        snap_topup = browser_mod.extract_snapshot(page, selectors)
+        assert snap_topup["rebuy_prompt_visible"] is True
+        assert snap_topup["hero_stack"] == 1000
+        assert snap_topup["rebuy_available"] is False
+        parsed_topup = parse_game_state(snap_topup)
+        assert parsed_topup.rebuy_prompt_visible is True
+        assert parsed_topup.rebuy_available is False
+
         # Two-step modal: Confirm Rebuy selector appears after clicking Rebuy.
         page.evaluate("window.__mock.setScenario('bust_confirm')")
         assert any(page.locator(selectors["rebuy_confirm"]).nth(i).is_visible()
@@ -462,6 +479,7 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
         "hero_cards": ["Ah", "Kd"], "board_cards": ["Qs", "Jh", "2c"], "pot": 100.0, "to_call": 50.0,
         "hero_stack": 1000.0, "big_blind": 2.0,
         "post_hand": False, "showdown": False, "next_hand_available": False,
+        "see_result_available": False, "rebuy_prompt_visible": False, "rebuy_available": False,
         "available_buttons": ["fold", "call", "raise"], "turn_indicator_active": True, "is_hero_turn": True,
         "street": "Flop", "fingerprint": exp["fingerprint"], "issues": [], "valid": True,
     }
@@ -470,6 +488,49 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
     assert "[live]" not in out and "clicked" not in out
     assert mock_server.snapshot_actions() == []
     assert "auto-player finished; browser closed" in out
+
+
+def test_see_result_selector_and_click_reveals_all_opponents(mock_server: MockGambitServer) -> None:
+    selectors = browser_mod.load_selectors()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1200, "height": 900})
+        page.goto(mock_server.url("showdown_see_result"))
+
+        snap = browser_mod.extract_snapshot(page, selectors)
+        assert snap["see_result_available"] is True
+        assert snap["see_result"]["visible"] is True
+        assert snap["see_result"]["text"] == "See Result"
+        state = parse_game_state(snap)
+        assert state.see_result_available is True
+        assert state.next_hand_available is False
+        assert all(not seat.revealed_cards for seat in state.opponents)
+
+        # Clicking See Result reveals every seated opponent's cards and Next Hand.
+        loc = page.locator(selectors["btn_see_result"])
+        visible_idx = next(i for i in range(loc.count()) if loc.nth(i).is_visible())
+        loc.nth(visible_idx).click()
+        page.wait_for_function(
+            "() => !document.getElementById('btn-see-result') || document.getElementById('btn-see-result').hidden"
+        )
+        snap2 = browser_mod.extract_snapshot(page, selectors)
+        assert snap2["see_result_available"] is False
+        assert snap2["next_hand"]["visible"] is True
+        state2 = parse_game_state(snap2)
+        assert state2.next_hand_available is True
+        revealed = {
+            seat.seat_name: tuple(seat.revealed_cards)
+            for seat in state2.opponents
+            if seat.seat_name
+        }
+        assert revealed == {
+            "Isabel": ("5c", "Ts"),
+            "Pierre": ("9h", "Qc"),
+            "Nora": ("Ks", "Qd"),
+            "Jimmy": ("2c", "Ac"),
+            "Luke": ("8c", "7d"),
+        }
+        browser.close()
 
 
 def test_showdown_dry_run_logs_all_revealed_hands_and_would_click_next_hand(
@@ -792,6 +853,39 @@ def test_showdown_live_clicks_next_hand_once_after_delay(mock_server: MockGambit
     assert "[SHOWDOWN] clicked Next Hand" in out
     actions = mock_server.snapshot_actions()
     assert [a["action"] for a in actions] == ["next-hand"]
+
+
+def test_showdown_live_clicks_see_result_waits_for_reveal_then_next_hand(
+    mock_server: MockGambitServer, tmp_path: Path
+) -> None:
+    mock_server.reset()
+    profile_dir = profile(tmp_path)
+    profiles_path = tmp_path / "profiles.json"
+    res = run_bot(
+        "--live", "--once", "--url", mock_server.url("showdown_see_result"),
+        "--poll-ms", "100", "--seed", "7",
+        "--profiles-path", str(profiles_path), profile_dir=profile_dir,
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "Traceback" not in out
+    assert "[SHOWDOWN] clicked See Result" in out
+    assert "[SHOWDOWN] Revealed hands:" in out
+    for expected in (
+        "Isabel 5c Ts (FOLD)",
+        "Pierre 9h Qc (FOLD)",
+        "Nora Ks Qd (FOLD)",
+        "Jimmy 2c Ac (WINNER)",
+        "Luke 8c 7d (FOLD)",
+    ):
+        assert expected in out, (expected, out)
+    assert "[SHOWDOWN] clicked Next Hand" in out
+    actions = mock_server.snapshot_actions()
+    assert [a["action"] for a in actions] == ["see-result", "next-hand"]
+    assert actions[0]["_received_at"] <= actions[1]["_received_at"]
+    reloaded = BotProfiler(profiles_path)
+    for name in ("Isabel", "Pierre", "Nora", "Jimmy", "Luke"):
+        assert reloaded.get(name)["revealed_hands_count"] == 1, name
 
 
 def test_live_waits_when_turn_indicator_is_inactive(mock_server: MockGambitServer, tmp_path: Path) -> None:
