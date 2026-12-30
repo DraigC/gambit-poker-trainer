@@ -31,6 +31,7 @@ from bot.autoplayer import (
     REBUY_DELAY_RANGE,
     HumanPointer,
     execute_action,
+    execute_see_result,
 )
 from engine.exploits import EXPLOIT_MATRIX
 from engine.profiler import BotProfiler
@@ -214,6 +215,7 @@ def test_gambit_captured_dom_selectors_extraction_and_raise_action() -> None:
   img { display: inline-block; width: 54px; height: 70px; }
   div { min-height: 16px; }
   input { display: block; width: 120px; height: 24px; }
+  #actions { position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; gap: 8px; z-index: 20; }
 </style>
 <div data-testid="board-cards">
   <div data-testid="board-card-0"><img src="__CARD_BACK__" alt=""><img src="__QH__" alt=""></div>
@@ -318,6 +320,102 @@ def test_gambit_captured_dom_selectors_extraction_and_raise_action() -> None:
         browser.close()
 
 
+def test_action_bar_rejects_opponent_fold_badge_above_strip() -> None:
+    """Opponent FOLD badge at 70% viewport must never be clicked."""
+    selectors = browser_mod.load_selectors()
+    html = """<!doctype html><html><body style="margin:0;height:100vh">
+    <div data-testid="hero-seat-block" style="position:absolute;top:12px;left:12px;width:180px;height:70px">
+      <div>ACTION</div><div data-testid="seat-stack">500</div>
+    </div>
+    <div data-testid="opponent-seat" style="position:absolute;top:70%;left:10%">
+      <span>Arthur</span>
+      <button id="opponent-fold" onclick="window.__opponentProfileOpened=true">Fold</button>
+    </div>
+    <section style="position:absolute;top:87%;left:50%;transform:translateX(-50%);display:flex;gap:10px">
+      <button id="hero-fold" onclick="window.__heroFoldClicked=true">Fold</button>
+      <button id="hero-call" onclick="window.__heroCallClicked=true">Call 50</button>
+    </section>
+    </body></html>"""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1000, "height": 800})
+        page.set_content(html)
+        hero_box = page.locator("#hero-fold").bounding_box()
+        assert hero_box is not None and hero_box["y"] >= 800 * 0.85
+
+        snap = browser_mod.extract_snapshot(page, selectors)
+        assert snap["buttons"]["fold"]["found"] is True
+        assert [b["text"] for b in snap["visible_buttons"]] == ["Fold", "Call 50"]
+
+        pointer = HumanPointer(page)
+        assert execute_action(page, {"action": "fold"}, selectors, pointer) is True
+        assert page.evaluate("window.__heroFoldClicked") is True
+        assert page.evaluate("window.__opponentProfileOpened || false") is False
+        browser.close()
+
+
+def test_see_result_clicks_nested_tabindex_div_in_bottom_strip() -> None:
+    selectors = browser_mod.load_selectors()
+    html = """<!doctype html><html><body style="margin:0;height:100vh">
+    <div data-testid="hero-seat-block" style="position:absolute;top:10px;left:10px;width:160px;height:60px">
+      <div>60</div>
+    </div>
+    <div id="action-area" style="position:absolute;top:88%;left:50%;transform:translateX(-50%)">
+      <div id="see-result" tabindex="0"
+           style="padding:12px 24px;background:#333;color:#fff"
+           onclick="window.__seeResultClicked = true"><div><span>See
+Result</span></div></div>
+    </div>
+    </body></html>"""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1000, "height": 800})
+        page.set_content(html)
+        snap = browser_mod.extract_snapshot(page, selectors)
+        assert snap["see_result_available"] is True
+        pointer = HumanPointer(page)
+        assert execute_see_result(page, selectors, pointer) is True
+        assert page.evaluate("window.__seeResultClicked") is True
+        browser.close()
+
+
+def test_profile_modal_dismissed_by_escape_before_action_click() -> None:
+    selectors = browser_mod.load_selectors()
+    html = """<!doctype html><html><body style="margin:0;height:100vh">
+    <div data-testid="hero-seat-block" style="position:absolute;top:10px;left:10px;width:160px;height:60px">
+      <div>60</div>
+    </div>
+    <section style="position:absolute;top:87%;left:50%;transform:translateX(-50%)">
+      <button id="hero-fold" onclick="window.__heroFoldClicked=true">Fold</button>
+    </section>
+    <div id="profile-modal"
+         style="position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:100;display:flex;align-items:center;justify-content:center">
+      <div style="background:#111;padding:20px">
+        <div>RATING</div>
+        <button id="profile-close" onclick="window.__closeClicked=true">×</button>
+      </div>
+    </div>
+    <script>
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          window.__escapePressed = true;
+          document.getElementById('profile-modal').style.display = 'none';
+        }
+      });
+    </script>
+    </body></html>"""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1000, "height": 800})
+        page.set_content(html)
+        pointer = HumanPointer(page)
+        assert execute_action(page, {"action": "fold"}, selectors, pointer) is True
+        assert page.evaluate("window.__escapePressed") is True
+        assert page.evaluate("window.__heroFoldClicked") is True
+        assert page.locator("#profile-modal").is_visible() is False
+        browser.close()
+
+
 def test_multiline_call_and_allin_action_bar_extraction_and_click() -> None:
     """Multi-line/nested Call/All-In labels parse and are clickable."""
     selectors = browser_mod.load_selectors()
@@ -332,7 +430,7 @@ def test_multiline_call_and_allin_action_bar_extraction_and_click() -> None:
     </div>
     <div data-testid="pot-amount">Pot: 100 BB</div>
     <div data-testid="to-call-amount">To call: 138 BB</div>
-    <div id="actions">
+    <div id="actions" style="position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; gap: 8px; z-index: 20;">
       <button id="fold" onclick="window.__clicked='fold'">Fold</button>
       <div id="call" tabindex="0" onclick="window.__clicked='call'">
         <span>Call</span><span>138</span>

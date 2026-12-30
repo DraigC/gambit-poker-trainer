@@ -1307,3 +1307,66 @@ def test_action_none_does_not_lock_turn_guard_and_logs_raw_buttons(tmp_path, mon
     out = stream.getvalue()
     assert "no safe action for this state; skipping without clicking (raw buttons:" in out
     assert "'Fold'" in out and "'Sit Out'" in out
+
+def test_turn_guard_releases_stale_turn_up_to_two_retries() -> None:
+    guard = TurnGuard(stale_after=4.0, max_retries=2)
+    guard.mark("fp", now=0.0)
+    assert guard.seen("fp")
+
+    assert guard.release_if_stale("fp", now=3.9) is False
+    assert guard.seen("fp") and guard.retries("fp") == 0
+
+    assert guard.release_if_stale("fp", now=4.0) is True
+    assert not guard.seen("fp") and guard.retries("fp") == 1
+
+    guard.mark("fp", now=4.0)
+    assert guard.release_if_stale("fp", now=8.0) is True
+    assert not guard.seen("fp") and guard.retries("fp") == 2
+
+    guard.mark("fp", now=8.0)
+    assert guard.release_if_stale("fp", now=12.0) is False
+    assert guard.seen("fp") and guard.retries("fp") == 2
+    guard.clear()
+    assert guard.retries("fp") == 0 and not guard.seen("fp")
+
+
+def test_autoplayer_stale_turn_warns_and_retries_twice_then_holds(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    snap = _player_snapshot([], buttons=("fold", "call", "raise"))
+    monkeypatch.setattr(autoplayer_mod.browser_mod, "extract_snapshot", lambda page, sel: snap)
+    stream = io.StringIO()
+    args = build_parser().parse_args(["--dry-run", "--profiles-path", str(path), "--seed", "7"])
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=stream),
+        rng=random.Random(7), profiler=profiler,
+    )
+    player.page = FakePage()
+    state = player._parse_state(snap)
+    player.guard.mark(state.fingerprint, now=0.0)
+    now = {"t": 5.0}
+    monkeypatch.setattr(autoplayer_mod.time, "monotonic", lambda: now["t"])
+
+    first = player._cycle()
+    assert first["status"] == "decided"
+    assert stream.getvalue().count("[warn] turn unchanged after click; retrying action") == 1
+    assert player.guard.retries(state.fingerprint) == 1
+
+    # Not stale yet -> held.
+    held = player._cycle()
+    assert held["status"] == "held"
+    assert "holding turn " in stream.getvalue()
+
+    # Second retry after another 4s.
+    now["t"] = 9.0
+    second = player._cycle()
+    assert second["status"] == "decided"
+    assert stream.getvalue().count("[warn] turn unchanged after click; retrying action") == 2
+    assert player.guard.retries(state.fingerprint) == 2
+
+    # Third stale window exhausts the two retries -> stay held.
+    now["t"] = 13.0
+    final = player._cycle()
+    assert final["status"] == "held"
+    assert stream.getvalue().count("[warn] turn unchanged after click; retrying action") == 2
+

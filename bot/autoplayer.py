@@ -311,28 +311,76 @@ class HudPrinter:
 # ---------------------------------------------------------------------------
 
 class TurnGuard:
-    """Remembers turn fingerprints that were already acted on (bounded LRU)."""
+    """Remembers turn fingerprints that were already acted on (bounded LRU).
 
-    def __init__(self, max_history: int = 128) -> None:
+    If a marked fingerprint is still active after ``stale_after`` seconds the
+    live loop can release it (bounded to ``max_retries`` retries per turn) so a
+    missed/ignored click never wedges the bot on ``holding turn`` forever.
+    """
+
+    def __init__(
+        self,
+        max_history: int = 128,
+        *,
+        stale_after: float = 4.0,
+        max_retries: int = 2,
+    ) -> None:
         self.max_history = max(1, int(max_history))
+        self.stale_after = max(0.0, float(stale_after))
+        self.max_retries = max(0, int(max_retries))
         self._order: deque[str] = deque()
         self._seen: set[str] = set()
+        self._marked_at: dict[str, float] = {}
+        self._retries: dict[str, int] = {}
 
     def seen(self, fingerprint: str) -> bool:
         return fingerprint in self._seen
 
-    def mark(self, fingerprint: str) -> None:
+    def retries(self, fingerprint: str) -> int:
+        return self._retries.get(fingerprint, 0)
+
+    def mark(self, fingerprint: str, *, now: float | None = None) -> None:
         if not fingerprint or fingerprint in self._seen:
             return
         self._seen.add(fingerprint)
         self._order.append(fingerprint)
+        self._marked_at[fingerprint] = time.monotonic() if now is None else float(now)
+        self._retries.setdefault(fingerprint, 0)
         while len(self._order) > self.max_history:
             old = self._order.popleft()
             self._seen.discard(old)
+            self._marked_at.pop(old, None)
+            self._retries.pop(old, None)
+
+    def release_if_stale(self, fingerprint: str, *, now: float | None = None) -> bool:
+        """Release ``fingerprint`` once it has held for ``stale_after`` seconds.
+
+        Returns True when the guard was released for a retry.  Each turn may
+        be retried at most ``max_retries`` times; after that the guard keeps
+        holding until the table state changes.
+        """
+        if fingerprint not in self._seen:
+            return False
+        if self._retries.get(fingerprint, 0) >= self.max_retries:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        marked_at = self._marked_at.get(fingerprint, current)
+        if current - marked_at < self.stale_after:
+            return False
+        self._seen.discard(fingerprint)
+        try:
+            self._order.remove(fingerprint)
+        except ValueError:
+            pass
+        self._marked_at.pop(fingerprint, None)
+        self._retries[fingerprint] = self._retries.get(fingerprint, 0) + 1
+        return True
 
     def clear(self) -> None:
         self._order.clear()
         self._seen.clear()
+        self._marked_at.clear()
+        self._retries.clear()
 
     def __len__(self) -> int:
         return len(self._seen)
@@ -364,8 +412,29 @@ class HumanPointer:
             box = locator.bounding_box()
             if not box or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
                 return False
-            cx = box["x"] + box["width"] * (0.5 + rng.uniform(-0.18, 0.18))
-            cy = box["y"] + box["height"] * (0.5 + rng.uniform(-0.18, 0.18))
+            center_x = float(box["x"]) + float(box["width"]) / 2.0
+            center_y = float(box["y"]) + float(box["height"]) / 2.0
+            # Prefer a standard Playwright click when the locator supports it.
+            # React Native Web div[tabindex="0"] controls occasionally fail
+            # actionability/interception checks; fall back to a direct mouse
+            # click at the element's bounding-box center.
+            click_fn = getattr(locator, "click", None)
+            if callable(click_fn):
+                try:
+                    click_fn(timeout=1200)
+                    self.x, self.y = center_x, center_y
+                    return True
+                except Exception:  # noqa: BLE001 - intercepted / not stable / detached
+                    try:
+                        self.page.mouse.click(center_x, center_y)
+                        self.x, self.y = center_x, center_y
+                        return True
+                    except Exception:  # noqa: BLE001
+                        return False
+            # Locators without .click() (unit-test fakes): human-like jittered
+            # pointer movement straight to page.mouse.click.
+            cx = float(box["x"]) + float(box["width"]) * (0.5 + rng.uniform(-0.18, 0.18))
+            cy = float(box["y"]) + float(box["height"]) * (0.5 + rng.uniform(-0.18, 0.18))
             steps = rng.randint(8, 18)
             self.page.mouse.move(cx, cy, steps=steps)
             time.sleep(rng.uniform(0.04, 0.14))
@@ -380,7 +449,105 @@ class HumanPointer:
 # Action execution
 # ---------------------------------------------------------------------------
 
-def _first_actionable(page: Any, selector: str) -> Any | None:
+_ACTION_CONTROL_SELECTOR = 'button, [role="button"], div[tabindex="0"]'
+_OPPONENT_SEAT_SELECTOR = (
+    "[data-testid='opponent-seat'], [data-testid='opponent-seats'], "
+    "[data-testid^='opponent'], "
+    "[data-testid='seat-block']:not([data-testid='hero-seat-block']), "
+    "[class*='opponent' i], .seat.villain, .seat:not(.hero), "
+    ".opponent-seat, [data-seat]:not([data-seat='hero'])"
+)
+_OPPONENT_SEAT_JS = """(el) => {
+  if (!el || !el.closest) return false;
+  try {
+    return !!el.closest(%s);
+  } catch (e) { return false; }
+}""" % json.dumps(_OPPONENT_SEAT_SELECTOR)
+_PROFILE_MODAL_JS = r"""() => {
+  if (!document.body) return false;
+  const text = String(document.body.innerText || document.body.textContent || "");
+  return /\bRATING\b/i.test(text);
+}"""
+
+
+def _viewport_height(page: Any) -> float | None:
+    """Best-effort viewport height (Playwright Page or test fake)."""
+    try:
+        size = getattr(page, "viewport_size", None)
+        if callable(size):
+            size = size()
+        if isinstance(size, Mapping) and size.get("height"):
+            height = float(size["height"])
+            if height > 0:
+                return height
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        value = page.evaluate("() => window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0")
+        if value:
+            height = float(value)
+            if height > 0:
+                return height
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _hero_seat_bottom(page: Any) -> float | None:
+    try:
+        loc = page.locator("[data-testid='hero-seat-block']")
+        count = min(loc.count(), 5)
+    except Exception:  # noqa: BLE001
+        return None
+    for i in range(count):
+        try:
+            candidate = loc.nth(i)
+            if not candidate.is_visible():
+                continue
+            box = candidate.bounding_box()
+            if box and float(box.get("height", 0)) > 0:
+                return float(box["y"]) + float(box["height"])
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _action_bar_thresholds(page: Any) -> tuple[float | None, float | None]:
+    height = _viewport_height(page)
+    min_y = height * 0.82 if height is not None else None
+    return min_y, _hero_seat_bottom(page)
+
+
+def _in_opponent_seat(candidate: Any) -> bool:
+    evaluate = getattr(candidate, "evaluate", None)
+    if not callable(evaluate):
+        return False
+    try:
+        return bool(evaluate(_OPPONENT_SEAT_JS))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _is_action_bar_target(candidate: Any, thresholds: tuple[float | None, float | None]) -> bool:
+    """Reject opponent seat badges and controls above the bottom action strip."""
+    if _in_opponent_seat(candidate):
+        return False
+    try:
+        box = candidate.bounding_box()
+    except Exception:  # noqa: BLE001
+        return False
+    if not box or float(box.get("width", 0)) <= 0 or float(box.get("height", 0)) <= 0:
+        return False
+    top = float(box.get("y", 0.0))
+    min_y, hero_bottom = thresholds
+    if min_y is not None and top < min_y - 0.5:
+        return False
+    if hero_bottom is not None and top < hero_bottom - 1.0:
+        return False
+    return True
+
+
+def _first_actionable(page: Any, selector: str, *, require_action_bar: bool = False) -> Any | None:
     """First visible + enabled element for ``selector`` or None. Never raises."""
     if not selector:
         return None
@@ -389,14 +556,141 @@ def _first_actionable(page: Any, selector: str) -> Any | None:
         count = min(loc.count(), 12)
     except Exception:  # noqa: BLE001
         return None
+    thresholds = _action_bar_thresholds(page) if require_action_bar else (None, None)
     for i in range(count):
         candidate = loc.nth(i)
         try:
-            if candidate.is_visible() and candidate.is_enabled():
+            if not (candidate.is_visible() and candidate.is_enabled()):
+                continue
+            if require_action_bar and not _is_action_bar_target(candidate, thresholds):
+                continue
+            return candidate
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _find_control_by_text(
+    page: Any,
+    pattern: re.Pattern[str],
+    *,
+    require_action_bar: bool = True,
+    max_len: int = 60,
+) -> Any | None:
+    """Scan clickable controls for a normalized text-label match."""
+    try:
+        loc = page.locator(_ACTION_CONTROL_SELECTOR)
+        count = min(loc.count(), 120)
+    except Exception:  # noqa: BLE001
+        return None
+    thresholds = _action_bar_thresholds(page) if require_action_bar else (None, None)
+    for i in range(count):
+        candidate = loc.nth(i)
+        try:
+            if not (candidate.is_visible() and candidate.is_enabled()):
+                continue
+            if require_action_bar and not _is_action_bar_target(candidate, thresholds):
+                continue
+            text = _normalize_action_label(candidate.inner_text(timeout=300))
+        except Exception:  # noqa: BLE001
+            continue
+        if text and len(text) <= max_len and pattern.match(text):
+            return candidate
+    return None
+
+
+def _profile_modal_visible(page: Any) -> bool:
+    try:
+        evaluate = getattr(page, "evaluate", None)
+        if callable(evaluate):
+            return bool(evaluate(_PROFILE_MODAL_JS))
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _find_profile_close_control(page: Any) -> Any | None:
+    """Find a visible close (×/X/Close) control inside an open profile modal."""
+    try:
+        loc = page.locator(_ACTION_CONTROL_SELECTOR)
+        count = min(loc.count(), 120)
+    except Exception:  # noqa: BLE001
+        return None
+    close_texts = {"×", "✕", "✖", "x", "close"}
+    for i in range(count):
+        candidate = loc.nth(i)
+        try:
+            if not (candidate.is_visible() and candidate.is_enabled()):
+                continue
+            text = _normalize_action_label(candidate.inner_text(timeout=300)).lower()
+            try:
+                aria = str(candidate.get_attribute("aria-label") or "").lower()
+            except Exception:  # noqa: BLE001
+                aria = ""
+            if text in close_texts or "close" in aria:
                 return candidate
         except Exception:  # noqa: BLE001
             continue
     return None
+
+
+def dismiss_profile_modal(page: Any) -> bool:
+    """Press Escape (or click the close control) on a bot RATING modal.
+
+    Returns True when a profile modal was detected and dismissed.  Never raises.
+    """
+    if not _profile_modal_visible(page):
+        return False
+    try:
+        keyboard = getattr(page, "keyboard", None)
+        if keyboard is not None:
+            keyboard.press("Escape")
+        else:
+            page.press("body", "Escape")
+    except Exception:  # noqa: BLE001
+        try:
+            page.press("body", "Escape")
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        wait_fn = getattr(page, "wait_for_timeout", None)
+        if callable(wait_fn):
+            wait_fn(50)
+    except Exception:  # noqa: BLE001
+        pass
+    if not _profile_modal_visible(page):
+        return True
+    # Escape didn't close it: click its close button via the usual click helper.
+    target = _find_profile_close_control(page)
+    if target is not None:
+        try:
+            click_fn = getattr(target, "click", None)
+            if callable(click_fn):
+                try:
+                    click_fn(timeout=800)
+                except Exception:  # noqa: BLE001
+                    box = target.bounding_box()
+                    if box:
+                        page.mouse.click(
+                            float(box["x"]) + float(box["width"]) / 2.0,
+                            float(box["y"]) + float(box["height"]) / 2.0,
+                        )
+            else:
+                box = target.bounding_box()
+                if box:
+                    page.mouse.click(
+                        float(box["x"]) + float(box["width"]) / 2.0,
+                        float(box["y"]) + float(box["height"]) / 2.0,
+                    )
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            wait_fn = getattr(page, "wait_for_timeout", None)
+            if callable(wait_fn):
+                wait_fn(50)
+        except Exception:  # noqa: BLE001
+            pass
+    return not _profile_modal_visible(page)
 
 
 def format_amount(amount: float) -> str:
@@ -431,9 +725,19 @@ def execute_rebuy(page: Any, selectors: Mapping[str, Any], pointer: HumanPointer
     return True
 
 
+_SEE_RESULT_PATTERN = re.compile(r"^(?:see|show)\s+results?$", re.I)
+
+
 def execute_see_result(page: Any, selectors: Mapping[str, Any], pointer: HumanPointer) -> bool:
     """Click the post-fold ``See Result`` control. Never raises."""
-    target = _first_actionable(page, str(selectors.get("btn_see_result") or ""))
+    dismiss_profile_modal(page)
+    # Same normalized-text matcher as _EXTRACT_JS, restricted to the bottom
+    # action-bar strip and clickable button/div[tabindex=0]/role=button nodes.
+    target = _find_control_by_text(page, _SEE_RESULT_PATTERN, require_action_bar=True)
+    if target is None:
+        target = _first_actionable(
+            page, str(selectors.get("btn_see_result") or ""), require_action_bar=True
+        )
     if target is None:
         return False
     return pointer.click(target)
@@ -465,27 +769,11 @@ def _normalize_action_label(text: Any) -> str:
 
 
 def _find_action_by_text(page: Any, action: str) -> Any | None:
-    """Locate a visible+enabled clickable control by normalised action label."""
+    """Locate a visible+enabled bottom action-bar control by label."""
     pattern = _ACTION_LABEL_PATTERNS.get(action)
     if pattern is None:
         return None
-    selector = 'button, [role="button"], div[tabindex="0"], span[tabindex="0"], a'
-    try:
-        loc = page.locator(selector)
-        count = min(loc.count(), 80)
-    except Exception:  # noqa: BLE001
-        return None
-    for i in range(count):
-        candidate = loc.nth(i)
-        try:
-            if not (candidate.is_visible() and candidate.is_enabled()):
-                continue
-            text = _normalize_action_label(candidate.inner_text(timeout=300))
-        except Exception:  # noqa: BLE001
-            continue
-        if text and len(text) <= 60 and pattern.match(text):
-            return candidate
-    return None
+    return _find_control_by_text(page, pattern, require_action_bar=True)
 
 
 def execute_action(
@@ -502,9 +790,12 @@ def execute_action(
     action = str(decision.get("action") or "")
     if action not in ("fold", "check", "call", "raise"):
         return False
+    dismiss_profile_modal(page)
 
     if action in ("fold", "check", "call"):
-        target = _first_actionable(page, str(selectors.get("btn_" + action) or ""))
+        target = _first_actionable(
+            page, str(selectors.get("btn_" + action) or ""), require_action_bar=True
+        )
         if target is None:
             target = _find_action_by_text(page, action)
         if target is None:
@@ -525,7 +816,7 @@ def execute_action(
         if confirm_loc is None:
             # Make sure there is something to submit before typing anything:
             # never touch the page when the whole raise flow cannot complete.
-            raise_loc = _first_actionable(page, raise_sel)
+            raise_loc = _first_actionable(page, raise_sel, require_action_bar=True)
             if raise_loc is None:
                 raise_loc = _find_action_by_text(page, "raise")
             if raise_loc is None:
@@ -560,7 +851,7 @@ def execute_action(
         return True
 
     # No usable amount input: click Raise and let the site apply its default.
-    raise_loc = _first_actionable(page, raise_sel)
+    raise_loc = _first_actionable(page, raise_sel, require_action_bar=True)
     if raise_loc is None:
         raise_loc = _find_action_by_text(page, "raise")
     if raise_loc is None:
@@ -1130,6 +1421,8 @@ class AutoPlayer:
     # -- one poll cycle ----------------------------------------------------
     def _cycle(self) -> dict[str, Any]:
         args = self.args
+        if self.page is not None:
+            dismiss_profile_modal(self.page)
         raw = browser_mod.extract_snapshot(self.page, self.selectors)
         if not isinstance(raw, dict) or raw.get("_error"):
             err = raw.get("_error") if isinstance(raw, dict) else "empty snapshot"
@@ -1157,8 +1450,11 @@ class AutoPlayer:
             self.printer.status("table state incomplete: " + "; ".join(state.issues))
             return {"status": "invalid"}
         if self.guard.seen(state.fingerprint):
-            self.printer.status(f"holding turn {state.fingerprint}: already handled, waiting for the table to update")
-            return {"status": "held"}
+            if self.guard.release_if_stale(state.fingerprint):
+                self.printer.warn("turn unchanged after click; retrying action")
+            else:
+                self.printer.status(f"holding turn {state.fingerprint}: already handled, waiting for the table to update")
+                return {"status": "held"}
 
         _target_seat, _target_profile, bot_type, profile_info = self._profile_target(state)
         active_opponents = active_opponent_count(state, fallback=args.opponents)

@@ -84,7 +84,7 @@ _BUILTIN_SELECTORS: dict[str, Any] = {
     "opponent_cards": "[data-testid^='opponent-cards-'] img[src^='data:image/svg+xml'], [data-testid='opponent-cards'] img[src^='data:image/svg+xml'], .opponent-hand img[src^='data:image/svg+xml'], .opponent-hand .card, .seat.villain .card",
     "next_hand": "div[tabindex='0']:has(:text-matches(\"^Next Hand$\")), button:text-matches(\"^Next Hand$\", \"i\"), [data-testid='btn-next-hand'], [data-testid='next-hand'], button.next-hand, [data-action='next-hand']",
     "post_hand_controls": "div[tabindex='0']:has(:text-matches(\"^(?:Next Hand|Share|Review)$\")), button:text-matches(\"^(?:Next Hand|Share|Review)$\", \"i\"), [data-testid='post-hand'] [tabindex='0'], [data-testid='post-hand'] button, .post-hand button, .post-hand [tabindex='0']",
-    "btn_see_result": "button:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\")), [role='button']:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\"), [data-testid='btn-see-result'], [data-testid='see-result'], button.see-result, [data-action='see-result']",
+    "btn_see_result": "button:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\"), button:has(:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\")), div[tabindex='0']:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\")), [role='button']:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\"), [role='button']:has(:text-matches(\"^(?:See|Show)\\s+Results?$\", \"i\")), [data-testid='btn-see-result'], [data-testid='see-result'], button.see-result, [data-action='see-result']",
     "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
     "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",
     "card_attributes": ["data-card", "data-value", "data-cards", "data-rank", "data-suit", "aria-label", "alt", "title", "src"],
@@ -171,6 +171,38 @@ _EXTRACT_JS = r"""
     // multi-line/nested action labels normalise to "Call 138" / "Raise to 45".
     return String(t).replace(/([A-Za-z])(\d)/g, "$1 $2").replace(/\s+/g, " ").trim();
   };
+  const actionControlSelector = 'button, [role="button"], div[tabindex="0"]';
+  const opponentSeatSelector = [
+    "[data-testid='opponent-seat']",
+    "[data-testid='opponent-seats']",
+    "[data-testid^='opponent']",
+    "[data-testid='seat-block']:not([data-testid='hero-seat-block'])",
+    "[class*='opponent' i]",
+    ".seat.villain",
+    ".seat:not(.hero)",
+    ".opponent-seat",
+    "[data-seat]:not([data-seat='hero'])"
+  ].join(", ");
+  const inOpponentSeat = (el) => {
+    if (!el || !el.closest) return false;
+    try { return !!el.closest(opponentSeatSelector); } catch (e) { return false; }
+  };
+  const inBottomActionBar = (el) => {
+    if (!el || !isVisible(el)) return false;
+    if (inOpponentSeat(el)) return false;
+    let rect;
+    try { rect = el.getBoundingClientRect(); } catch (e) { return false; }
+    const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+    if (vh > 0 && rect.top < vh * 0.82) return false;
+    const hero = document.querySelector("[data-testid='hero-seat-block']");
+    if (hero && isVisible(hero)) {
+      try {
+        const hr = hero.getBoundingClientRect();
+        if (rect.top < hr.bottom - 1) return false;
+      } catch (e) {}
+    }
+    return true;
+  };
   const actionTextRe = {
     fold: /^fold(?:\s*:?\s*\d[\d,.]*)?$/i,
     check: /^check(?:\s*:?\s*\d[\d,.]*)?$/i,
@@ -181,13 +213,29 @@ _EXTRACT_JS = r"""
   const clickableByActionText = (key) => {
     const re = actionTextRe[key];
     if (!re) return null;
-    const els = safeAll('button, [role="button"], div[tabindex="0"], span[tabindex="0"], a');
+    const els = safeAll(actionControlSelector);
     const seen = new Set();
     for (const el of els) {
-      if (seen.has(el) || !isVisible(el)) continue;
+      if (seen.has(el) || !inBottomActionBar(el)) continue;
       seen.add(el);
       const t = normalizeActionText(el);
       if (t && t.length <= 60 && re.test(t)) return el;
+    }
+    return null;
+  };
+  const findFirstInActionBar = (selector) => {
+    const all = safeAll(selector);
+    for (const el of all) { if (inBottomActionBar(el)) return el; }
+    return null;
+  };
+  const clickableInActionBarByText = (regex) => {
+    const els = safeAll(actionControlSelector);
+    const seen = new Set();
+    for (const el of els) {
+      if (seen.has(el) || !inBottomActionBar(el)) continue;
+      seen.add(el);
+      const t = normalizeActionText(el);
+      if (t && t.length <= 60 && regex.test(t)) return el;
     }
     return null;
   };
@@ -655,35 +703,32 @@ _EXTRACT_JS = r"""
     }
 
     // -- "See Result" / "See Results" / "Show Result" post-fold control ----
+    // Same normalized-text matcher + bottom action-bar strip restriction.
     const seeResultRe = /^(?:see|show)\s+results?$/i;
     let seeResultEl = null;
     if (sel.btn_see_result) {
-      const configured = findFirstVisible(sel.btn_see_result);
+      const configured = findFirstInActionBar(sel.btn_see_result);
       if (configured) {
-        const t = textOf(configured);
-        if (t && seeResultRe.test(t)) seeResultEl = configured;
+        const t = normalizeActionText(configured);
+        if (t && t.length <= 60 && seeResultRe.test(t)) seeResultEl = configured;
       }
     }
     if (!seeResultEl) {
-      for (const el of safeAll('button, [role="button"], div[tabindex="0"], span[tabindex="0"]')) {
-        if (!isVisible(el)) continue;
-        const t = textOf(el);
-        if (t && t.length <= 40 && seeResultRe.test(t)) { seeResultEl = el; break; }
-      }
+      seeResultEl = clickableInActionBarByText(seeResultRe);
     }
     if (seeResultEl) {
       out.see_result = {
         found: true,
         visible: isVisible(seeResultEl),
         enabled: isEnabled(seeResultEl),
-        text: textOf(seeResultEl)
+        text: normalizeActionText(seeResultEl)
       };
       out.see_result_available = !!(out.see_result.visible && out.see_result.enabled);
     }
 
     const actionSelectors = {fold: sel.btn_fold, check: sel.btn_check, call: sel.btn_call, raise: sel.btn_raise};
     for (const key of Object.keys(actionSelectors)) {
-      let el = findBest(actionSelectors[key]);
+      let el = findFirstInActionBar(actionSelectors[key]);
       if (!el) el = clickableByActionText(key);
       if (el) {
         out.buttons[key] = {found: true, visible: isVisible(el), enabled: isEnabled(el), text: normalizeActionText(el), selector: actionSelectors[key]};
@@ -706,7 +751,7 @@ _EXTRACT_JS = r"""
     const seenBtn = new Set();
     for (const el of btnEls) {
       if (seenBtn.has(el)) continue;
-      if (!isVisible(el)) continue;
+      if (!inBottomActionBar(el)) continue;
       const t = normalizeActionText(el) || String(el.value || "").trim();
       const isNative = el.tagName === "BUTTON" || el.tagName === "INPUT" || el.tagName === "A" || el.getAttribute("role") === "button";
       if (!isNative && !isActionLabel(t)) continue;
