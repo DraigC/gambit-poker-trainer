@@ -435,6 +435,81 @@ def test_preflop_weak_offsuit_trash_folds_instead_of_limping(hero: list[str]) ->
     assert any("trash" in n for n in d["notes"])
 
 
+@pytest.mark.parametrize(
+    "hero",
+    [["9h", "9d"], ["8d", "8c"], ["Ad", "Jc"], ["Kh", "Qs"]],
+)
+def test_preflop_open_raise_hands_raise_two_and_half_to_three_bb(hero: list[str]) -> None:
+    state = GameState(
+        hero_cards=list(hero), board_cards=[], pot=4.0, to_call=2.0,
+        available_buttons=list(ALL_BUTTONS), turn_indicator_active=True, is_hero_turn=True,
+        street="Preflop", fingerprint="preflop-open", hero_stack=200.0, big_blind=2.0,
+    )
+    d = decide(
+        state, bot_type="calling_station", opponents=5, iterations=2500, rng=random.Random(7),
+    )
+    assert d["action"] == "raise", (hero, d)
+    assert 2.5 <= d["amount"] / 2.0 <= 3.0, (hero, d["amount"])
+    assert d["to_call_bb"] == pytest.approx(1.0)
+    assert any("open-raise" in n for n in d["notes"])
+
+
+@pytest.mark.parametrize("hero", [["Qs", "6d"], ["Ts", "5h"]])
+def test_preflop_trash_still_folds_in_six_max_unopened_pot(hero: list[str]) -> None:
+    state = GameState(
+        hero_cards=list(hero), board_cards=[], pot=4.0, to_call=2.0,
+        available_buttons=list(ALL_BUTTONS), turn_indicator_active=True, is_hero_turn=True,
+        street="Preflop", fingerprint="preflop-trash", hero_stack=200.0, big_blind=2.0,
+    )
+    d = decide(
+        state, bot_type="calling_station", opponents=5, iterations=2500, rng=random.Random(7),
+    )
+    assert d["action"] == "fold", (hero, d["action"], d["notes"])
+    assert any("trash" in n for n in d["notes"])
+
+
+@pytest.mark.parametrize(
+    "hero",
+    [["2h", "2s"], ["5h", "5s"], ["As", "5s"], ["Ts", "9s"], ["8d", "7d"]],
+)
+def test_preflop_playable_hands_do_not_fold_on_raw_multiway_equity(hero: list[str]) -> None:
+    state = GameState(
+        hero_cards=list(hero), board_cards=[], pot=4.0, to_call=2.0,
+        available_buttons=list(ALL_BUTTONS), turn_indicator_active=True, is_hero_turn=True,
+        street="Preflop", fingerprint="preflop-playable", hero_stack=200.0, big_blind=2.0,
+    )
+    d = decide(
+        state, bot_type="calling_station", opponents=5, iterations=2500, rng=random.Random(7),
+    )
+    assert d["action"] != "fold", (hero, d["action"], d["notes"])
+
+
+def test_preflop_big_blind_threads_into_raise_defense_thresholds() -> None:
+    # 12 chips is a 6 bb raise at $1/$2 (+10%) but a 12 bb 3-bet at $1/$1 (+18%).
+    state_bb2 = GameState(
+        hero_cards=["As", "5d"], board_cards=[], pot=20.0, to_call=12.0,
+        available_buttons=list(ALL_BUTTONS), turn_indicator_active=True, is_hero_turn=True,
+        street="Preflop", fingerprint="bb2", hero_stack=200.0, big_blind=2.0,
+    )
+    d2 = decide(
+        state_bb2, bot_type="calling_station", opponents=5, iterations=2500, rng=random.Random(7),
+    )
+    assert d2["to_call_bb"] == pytest.approx(6.0)
+    assert any("preflop raise range-tightness penalty +10%" in n for n in d2["notes"])
+    assert d2["action"] == "fold"  # weak offsuit ace vs a raise
+
+    state_bb1 = GameState(
+        hero_cards=["As", "5d"], board_cards=[], pot=20.0, to_call=12.0,
+        available_buttons=list(ALL_BUTTONS), turn_indicator_active=True, is_hero_turn=True,
+        street="Preflop", fingerprint="bb1", hero_stack=200.0, big_blind=1.0,
+    )
+    d1 = decide(
+        state_bb1, bot_type="calling_station", opponents=5, iterations=2500, rng=random.Random(7),
+    )
+    assert d1["to_call_bb"] == pytest.approx(12.0)
+    assert any("preflop 3-bet/all-in range-tightness penalty +18%" in n for n in d1["notes"])
+
+
 def test_preflop_raise_and_3bet_tighten_required_equity() -> None:
     # A genuinely strong hand continues versus a raise, but pays +10% req.
     vs_raise = decide_fixed(["As", "Qs"], [], 30, 6, ALL_BUTTONS, bot="calling_station")

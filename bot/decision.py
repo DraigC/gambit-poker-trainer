@@ -73,6 +73,10 @@ MIN_LEFT_BEHIND_SHOVE_BB = 4.0
 
 # Strategy leak guards (all in bb / percent equity).
 TRASH_OFFSUIT = frozenset({"J5o", "Q6o", "95o", "82o", "73o", "K3o", "54o", "Q4o"})
+PLAYABLE_SUITED_CONNECTORS = frozenset({"T9s", "98s", "87s"})
+PREFLOP_OPEN_RAISE_MIN_BB = 2.5
+PREFLOP_OPEN_RAISE_MAX_BB = 3.0
+PREFLOP_OPEN_RAISE_DEFAULT_BB = 2.75
 PREFLOP_RAISE_TO_CALL_BB = 4.0
 PREFLOP_3BET_TO_CALL_BB = 12.0
 PREFLOP_RAISE_REQUIRED_PENALTY = 10.0
@@ -330,6 +334,60 @@ def is_weak_offsuit_trash(info: Mapping[str, Any]) -> bool:
     return True
 
 
+def is_open_raise_preflop_hand(info: Mapping[str, Any]) -> bool:
+    """Strong/medium hands opened to 2.5-3 bb in unopened or limped pots.
+
+    Range: 66+, ATs+, AJo+, KQs, KQo, QJs and JTs.
+    """
+    if not info.get("valid"):
+        return False
+    high_idx = int(info.get("high_idx", -1))
+    low_idx = int(info.get("low_idx", -1))
+    is_suited = bool(info.get("is_suited"))
+    if info.get("is_pair"):
+        return low_idx >= _RANKS.index("6")
+    # ATs+ / AJo+ (suited aces with T+ kicker, offsuit aces with J+ kicker).
+    if info.get("has_ace"):
+        if is_suited:
+            return low_idx >= _RANKS.index("T")
+        return low_idx >= _RANKS.index("J")
+    if high_idx == _RANKS.index("K") and low_idx == _RANKS.index("Q"):
+        return True
+    if high_idx == _RANKS.index("Q") and low_idx == _RANKS.index("J") and is_suited:
+        return True
+    if high_idx == _RANKS.index("J") and low_idx == _RANKS.index("T") and is_suited:
+        return True
+    return False
+
+
+def is_playable_preflop_hand(info: Mapping[str, Any]) -> bool:
+    """Playable hands that must not be folded purely on 6-way raw equity.
+
+    Range: 22+, A2s+, ATo+, KTs+, KJo+, QTs+, JTs, T9s, 98s, 87s.
+    """
+    if not info.get("valid"):
+        return False
+    if info.get("is_pair") or info.get("is_suited_ace"):
+        return True
+    high_idx = int(info.get("high_idx", -1))
+    low_idx = int(info.get("low_idx", -1))
+    is_suited = bool(info.get("is_suited"))
+    if info.get("has_ace") and low_idx >= _RANKS.index("T"):
+        return True
+    if high_idx == _RANKS.index("K"):
+        if is_suited and low_idx >= _RANKS.index("T"):  # KTs+
+            return True
+        if not is_suited and low_idx >= _RANKS.index("J"):  # KJo+
+            return True
+    if high_idx == _RANKS.index("Q") and is_suited and low_idx >= _RANKS.index("T"):  # QTs+
+        return True
+    if info.get("code") in PLAYABLE_SUITED_CONNECTORS:
+        return True
+    if high_idx == _RANKS.index("J") and low_idx == _RANKS.index("T") and is_suited:
+        return True
+    return False
+
+
 def is_strong_preflop_hand(info: Mapping[str, Any]) -> bool:
     """Genuinely strong continue range vs a raise: pairs/broadways/aces/connectors."""
     if not info.get("valid"):
@@ -525,6 +583,7 @@ def decide(
     street = street_for_board(board)
     required_raw = required_equity_pct(pot, to_call)
     stack_bb = (hero_stack / big_blind) if hero_stack > 0 else 0.0
+    to_call_bb = (to_call / big_blind) if big_blind > 0 else to_call
     spr = (hero_stack / max(pot, 1.0)) if hero_stack > 0 else 0.0
     is_short_stack = 0.0 < stack_bb <= SHORT_STACK_BB
     is_deep_stack = stack_bb >= DEEP_STACK_BB
@@ -538,13 +597,16 @@ def decide(
     force_fold_reason: str | None = None
     short_push = False
     commit_allin = False
+    preflop_unopened_or_limped = False
+    preflop_open_raise_override = False
 
     if street == "Preflop":
+        preflop_unopened_or_limped = to_call_bb <= 1.0 + 1e-9 and not facing_all_in
         if is_weak_offsuit_trash(hand_info):
             force_fold_reason = f"preflop trash hand {hand_info.get('code') or 'offsuit'} folds (never open-limp)"
 
-        if to_call >= PREFLOP_RAISE_TO_CALL_BB or (facing_all_in and to_call > 0):
-            if to_call >= PREFLOP_3BET_TO_CALL_BB or facing_all_in:
+        if to_call_bb >= PREFLOP_RAISE_TO_CALL_BB or (facing_all_in and to_call > 0):
+            if to_call_bb >= PREFLOP_3BET_TO_CALL_BB or facing_all_in:
                 required_penalty += PREFLOP_3BET_REQUIRED_PENALTY
                 notes.append(
                     f"preflop 3-bet/all-in range-tightness penalty +{PREFLOP_3BET_REQUIRED_PENALTY:.0f}% required equity"
@@ -554,7 +616,7 @@ def decide(
                 notes.append(
                     f"preflop raise range-tightness penalty +{PREFLOP_RAISE_REQUIRED_PENALTY:.0f}% required equity"
                 )
-            deep_call_off = to_call >= DEEP_CALL_OFF_TO_CALL_BB
+            deep_call_off = to_call_bb >= DEEP_CALL_OFF_TO_CALL_BB
             strong_enough = is_strong_preflop_hand(hand_info)
             if deep_call_off and not is_premium_preflop_hand(hand_info):
                 strong_enough = False
@@ -630,6 +692,33 @@ def decide(
         else:
             intent = "raise"
             notes.append("short-stack commit: shove all-in with top pair+")
+    elif street == "Preflop" and preflop_unopened_or_limped:
+        code = str(hand_info.get("code") or "playable")
+        if is_open_raise_preflop_hand(hand_info):
+            if intent != "raise":
+                intent = "raise"
+                preflop_open_raise_override = True
+                notes.append(
+                    f"playable preflop hand {code} open-raises to "
+                    f"{PREFLOP_OPEN_RAISE_MIN_BB:g}-{PREFLOP_OPEN_RAISE_MAX_BB:g} bb"
+                )
+        elif is_playable_preflop_hand(hand_info):
+            if intent == "fold" or (to_call > 0 and intent == "check"):
+                if to_call > 0 and "call" in buttons:
+                    intent = "call"
+                    notes.append(
+                        f"playable preflop hand {code} calls/limps instead of folding on raw multiway equity"
+                    )
+                elif intent == "fold" and "call" in buttons:
+                    intent = "call"
+                    notes.append(
+                        f"playable preflop hand {code} calls/iso-raises instead of folding on raw multiway equity"
+                    )
+                elif intent == "fold" and "check" in buttons:
+                    intent = "check"
+                    notes.append(
+                        f"playable preflop hand {code} checks instead of folding on raw multiway equity"
+                    )
 
     if (
         not commit_allin
@@ -686,6 +775,18 @@ def decide(
         if (short_push or commit_allin) and hero_stack > 0:
             amount = round(hero_stack, 1)
             fraction = None
+        elif preflop_open_raise_override:
+            target_bb = PREFLOP_OPEN_RAISE_DEFAULT_BB
+            amount = clamp_raise_amount(
+                target_bb * big_blind,
+                pot,
+                to_call,
+                hero_stack=hero_stack if hero_stack > 0 else None,
+            )
+            fraction = None
+            notes.append(f"open-raise sized to {amount / big_blind:.1f} bb")
+            if hero_stack > 0 and amount >= hero_stack - 1e-9:
+                notes.append(f"raise sized to all-in shove ({hero_stack:.1f} bb)")
         else:
             amount, fraction, was_clamped = raise_amount(
                 pot,
@@ -729,7 +830,9 @@ def decide(
         "board_cards": board,
         "pot": pot,
         "to_call": to_call,
+        "to_call_bb": r2(to_call_bb),
         "hero_stack": hero_stack,
+        "big_blind": big_blind,
         "stack_bb": r2(stack_bb),
         "spr": r2(spr),
         "available_buttons": offered_buttons,

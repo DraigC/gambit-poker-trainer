@@ -427,13 +427,14 @@ def turn_fingerprint(
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
-OPPONENT_STATUSES = ("FOLD", "CHECK", "CALL", "BET", "RAISE", "ALL-IN")
+OPPONENT_STATUSES = ("FOLD", "CHECK", "CALL", "BET", "RAISE", "ALL-IN", "WINNER")
 _STATUS_ALIASES: dict[str, str] = {
     "FOLD": "FOLD", "FOLDS": "FOLD", "FOLDED": "FOLD",
     "CHECK": "CHECK", "CHECKS": "CHECK", "CHECKED": "CHECK",
     "CALL": "CALL", "CALLS": "CALL", "CALLED": "CALL",
     "BET": "BET", "BETS": "BET",
     "RAISE": "RAISE", "RAISES": "RAISE",
+    "WINNER": "WINNER", "WINNERS": "WINNER", "WON": "WINNER",
     "ALL-IN": "ALL-IN", "ALL IN": "ALL-IN", "ALLIN": "ALL-IN", "ALL_IN": "ALL-IN",
 }
 
@@ -447,7 +448,7 @@ def normalize_opponent_status(raw: Any) -> str:
         return ""
     if text in _STATUS_ALIASES:
         return _STATUS_ALIASES[text]
-    for needle in ("ALL-IN", "ALL IN", "ALLIN", "RAISE", "CALL", "CHECK", "BET", "FOLD"):
+    for needle in ("ALL-IN", "ALL IN", "ALLIN", "WINNER", "RAISE", "CALL", "CHECK", "BET", "FOLD"):
         start = 0
         while True:
             idx = text.find(needle, start)
@@ -535,6 +536,10 @@ class GameState:
     issues: list[str] = field(default_factory=list)
     opponents: list[OpponentSeat] = field(default_factory=list)
     hero_stack: float = 0.0
+    big_blind: float = DEFAULT_BIG_BLIND_BB
+    post_hand: bool = False
+    showdown: bool = False
+    next_hand_available: bool = False
 
     @property
     def valid(self) -> bool:
@@ -559,7 +564,8 @@ class GameState:
         """Hero stack measured in big blinds."""
         if self.hero_stack <= 0:
             return 0.0
-        return self.hero_stack / DEFAULT_BIG_BLIND_BB
+        bb = self.big_blind if self.big_blind > 0 else DEFAULT_BIG_BLIND_BB
+        return self.hero_stack / bb
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -568,6 +574,10 @@ class GameState:
             "pot": self.pot,
             "to_call": self.to_call,
             "hero_stack": self.hero_stack,
+            "big_blind": self.big_blind,
+            "post_hand": self.post_hand,
+            "showdown": self.showdown,
+            "next_hand_available": self.next_hand_available,
             "available_buttons": list(self.available_buttons),
             "turn_indicator_active": self.turn_indicator_active,
             "is_hero_turn": self.is_hero_turn,
@@ -662,7 +672,11 @@ def _button_found(info: Any) -> bool:
     return isinstance(info, Mapping) and _flag(info, "found", True)
 
 
-def parse_game_state(snapshot: Mapping[str, Any] | None) -> GameState:
+def parse_game_state(
+    snapshot: Mapping[str, Any] | None,
+    *,
+    big_blind: float = DEFAULT_BIG_BLIND_BB,
+) -> GameState:
     """Turn a raw DOM snapshot (plain dict) into a validated ``GameState``.
 
     The snapshot is expected to look like::
@@ -795,6 +809,51 @@ def parse_game_state(snapshot: Mapping[str, Any] | None) -> GameState:
 
     is_hero_turn = (indicator_active and bool(available)) if indicator_found else bool(available)
 
+    # -- post-hand / showdown controls + revealed cards -------------------
+    opponents = parse_opponents(snap)
+    control_texts: list[str] = []
+    raw_controls = snap.get("post_hand_controls")
+    if isinstance(raw_controls, (list, tuple)):
+        for control in raw_controls:
+            if not isinstance(control, Mapping):
+                continue
+            if not _flag(control, "visible", True):
+                continue
+            text = _info_text(control).strip().lower()
+            if text in ("next hand", "share", "review"):
+                control_texts.append(text)
+    # The visible_buttons fallback may also carry post-hand controls.
+    for candidate in visible_list:
+        if _button_available(candidate):
+            text = _info_text(candidate).strip().lower()
+            if text in ("next hand", "share", "review"):
+                control_texts.append(text)
+
+    raw_next = snap.get("next_hand")
+    next_hand_available = False
+    if isinstance(raw_next, Mapping):
+        if _flag(raw_next, "found", True):
+            next_text = _info_text(raw_next).strip().lower()
+            if (
+                _flag(raw_next, "visible", True)
+                and _flag(raw_next, "enabled", True)
+                and (not next_text or next_text == "next hand")
+            ):
+                next_hand_available = True
+    if "next hand" in control_texts:
+        next_hand_available = True
+
+    showdown_revealed = any(seat.revealed_cards for seat in opponents)
+    post_hand = bool(control_texts or next_hand_available or showdown_revealed)
+    showdown = post_hand
+
+    try:
+        bb = float(big_blind)
+    except (TypeError, ValueError):
+        bb = DEFAULT_BIG_BLIND_BB
+    if not math.isfinite(bb) or bb <= 0:
+        bb = DEFAULT_BIG_BLIND_BB
+
     return GameState(
         hero_cards=hero,
         board_cards=board,
@@ -806,6 +865,10 @@ def parse_game_state(snapshot: Mapping[str, Any] | None) -> GameState:
         street=street_for_board(board),
         fingerprint=turn_fingerprint(hero, board, pot, to_call),
         issues=issues,
-        opponents=parse_opponents(snap),
+        opponents=opponents,
         hero_stack=hero_stack,
+        big_blind=bb,
+        post_hand=post_hand,
+        showdown=showdown,
+        next_hand_available=next_hand_available,
     )

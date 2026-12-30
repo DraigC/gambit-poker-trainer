@@ -86,6 +86,9 @@ _STATUS_ALIASES = {
     "ALL IN": "ALL-IN",
     "ALLIN": "ALL-IN",
     "ALL_IN": "ALL-IN",
+    "WINNER": "WINNER",
+    "WINNERS": "WINNER",
+    "WON": "WINNER",
 }
 AGGRESSIVE_STATUSES = frozenset({"BET", "RAISE", "ALL-IN"})
 VOLUNTARY_PREFLOP_STATUSES = frozenset({"CALL", "BET", "RAISE", "ALL-IN"})

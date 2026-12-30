@@ -14,6 +14,9 @@
   "rebuy_confirm": "button:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\")), [role='button']:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), [data-testid='rebuy-confirm'], [data-testid='btn-rebuy-confirm'], button.rebuy-confirm, button[data-action='rebuy-confirm']",
   "hero_stack": "[data-testid='hero-stack'], [data-testid='hero-stack-amount'], [data-testid='hero-seat-block'] [data-testid='seat-stack'], .hero-stack, .hero .stack, [data-stack='hero']",
   "opponent_seats": "[data-testid='opponent-seat'], [data-testid='seat-block']:not([data-testid='hero-seat-block']), .seat.villain, .opponent-seat, [data-seat]:not([data-seat='hero'])",
+  "opponent_cards": "[data-testid^='opponent-cards-'] img[src^='data:image/svg+xml'], [data-testid='opponent-cards'] img[src^='data:image/svg+xml'], .opponent-hand img[src^='data:image/svg+xml'], .opponent-hand .card, .seat.villain .card",
+  "next_hand": "div[tabindex='0']:has(:text-matches(\"^Next Hand$\")), button:text-matches(\"^Next Hand$\", \"i\"), [data-testid='btn-next-hand'], [data-testid='next-hand'], button.next-hand, [data-action='next-hand']",
+  "post_hand_controls": "div[tabindex='0']:has(:text-matches(\"^(?:Next Hand|Share|Review)$\")), button:text-matches(\"^(?:Next Hand|Share|Review)$\", \"i\"), [data-testid='post-hand'] [tabindex='0'], [data-testid='post-hand'] button, .post-hand button, .post-hand [tabindex='0']",
 
   "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
   "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",

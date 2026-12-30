@@ -79,6 +79,12 @@
   .hint { color: var(--muted); font-size: 12px; width: min(920px, 100%); margin-top: 14px; word-break: break-word; }
   .hint code { color: #cbd5e1; background: rgba(148,163,184,.12); padding: 2px 6px; border-radius: 5px; }
   .hero-stack { font-size: 12px; color: #fde68a; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .post-hand { display: flex; gap: 12px; margin-top: 14px; }
+  .post-hand[hidden] { display: none; }
+  .post-hand-btn {
+    cursor: pointer; padding: 10px 22px; border-radius: 8px; background: #1f2937; color: var(--ink);
+    border: 1px solid #334155; font-weight: 700; user-select: none;
+  }
   .rebuy-modal {
     position: fixed; inset: 0; background: rgba(2, 6, 23, .72); display: flex; align-items: center; justify-content: center;
     z-index: 50; padding: 20px;
@@ -132,6 +138,12 @@
     <button type="button" class="btn btn-raise" data-testid="btn-raise" data-action="raise" id="btn-raise">Raise</button>
     <button type="button" class="btn raise-confirm" data-testid="raise-confirm" data-action="confirm-raise" id="btn-raise-confirm" hidden>Confirm Raise</button>
   </div>
+</section>
+
+<section class="post-hand" id="post-hand-controls" data-testid="post-hand" hidden>
+  <div tabindex="0" class="post-hand-btn" data-testid="btn-next-hand" data-action="next-hand" id="btn-next-hand"><div>Next Hand</div></div>
+  <div tabindex="0" class="post-hand-btn" data-testid="btn-share" id="btn-share"><div>Share</div></div>
+  <div tabindex="0" class="post-hand-btn" data-testid="btn-review" id="btn-review"><div>Review</div></div>
 </section>
 
 <div class="rebuy-modal" id="rebuy-modal" data-testid="rebuy-modal" role="dialog" aria-label="Rebuy" hidden>
@@ -215,7 +227,20 @@
                     rebuyConfirm: true, buttons: { fold: false, check: false, call: false, raise: false } },
     // Broken/sticky modal: clicking rebuy leaves the prompt open (for guard tests).
     bust_sticky: { hero: [], board: [], pot: 0, toCall: 0, turn: false, heroStack: 0, rebuyPrompt: true,
-                   rebuySticky: true, buttons: { fold: false, check: false, call: false, raise: false } }
+                   rebuySticky: true, buttons: { fold: false, check: false, call: false, raise: false } },
+    // Showdown: Hero folded, all opponent hands revealed, Next Hand controls visible.
+    showdown: {
+      hero: ["4s", "5d"], board: ["As", "3s", "Ah"], pot: 22, toCall: 0, turn: false,
+      heroStack: 149, postHand: true,
+      buttons: { fold: false, check: false, call: false, raise: false },
+      opponents: [
+        { name: "Isabel", status: "FOLD", cards: ["5c", "Ts"], stack: 516 },
+        { name: "Pierre", status: "FOLD", cards: ["9h", "Qc"], stack: 185 },
+        { name: "Nora", status: "FOLD", cards: ["Ks", "Qd"], stack: 324 },
+        { name: "Jimmy", status: "WINNER", cards: ["2c", "Ac"], stack: 433 },
+        { name: "Luke", status: "FOLD", cards: ["8c", "7d"], stack: 171 }
+      ]
+    }
   };
 
   // ---------------------------------------------------------------- elements
@@ -226,7 +251,8 @@
       btnRaise = $("btn-raise"), raiseBox = $("raise-box"), raiseInput = $("raise-input"),
       btnConfirm = $("btn-raise-confirm"), lastActionEl = $("last-action"), botNameEl = $("bot-name"),
       opponentSeatsEl = $("opponent-seats"), heroStackEl = $("hero-stack"), rebuyModalEl = $("rebuy-modal"),
-      btnRebuy = $("btn-rebuy"), btnRebuyConfirm = $("btn-rebuy-confirm");
+      btnRebuy = $("btn-rebuy"), btnRebuyConfirm = $("btn-rebuy-confirm"),
+      postHandEl = $("post-hand-controls"), btnNextHand = $("btn-next-hand");
 
   var state = null;
   var confirmOpen = false;
@@ -237,6 +263,7 @@
   window.__actionLog = [];
   window.__clickCount = 0;
   window.__rebuyCount = 0;
+  window.__nextHandCount = 0;
 
   // ---------------------------------------------------------------- render
   function normaliseCard(spec) {
@@ -374,7 +401,13 @@
     raiseInput.value = "";
     btnConfirm.hidden = !(isTurn && s.raiseConfirm && confirmOpen);
     renderRebuy();
+    renderPostHand();
     renderLastAction();
+  }
+
+  function renderPostHand() {
+    if (!postHandEl) return;
+    postHandEl.hidden = !(state && (state.postHand || state.showdown));
   }
 
   function renderRebuy() {
@@ -447,6 +480,12 @@
     btnConfirm.hidden = true;
     recordAction("raise", readRaiseAmount());
   });
+  btnNextHand.addEventListener("click", function () {
+    recordAction("next-hand", null);
+    window.__nextHandCount += 1;
+    if (state) { state.postHand = false; state.showdown = false; }
+    renderPostHand();
+  });
 
   function finishRebuyVisual() {
     window.__rebuyCount = (window.__rebuyCount || 0) + 1;
@@ -492,6 +531,7 @@
       window.__actionLog = [];
       window.__clickCount = 0;
       window.__rebuyCount = 0;
+      window.__nextHandCount = 0;
       renderLastAction();
     }
   };

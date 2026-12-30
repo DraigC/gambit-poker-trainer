@@ -26,6 +26,7 @@ from bot.parser import (
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 GAMBIT_FACES = json.loads((FIXTURES / "gambit_face_cards.json").read_text(encoding="utf-8"))
+GAMBIT_SHOWDOWN = json.loads((FIXTURES / "gambit_showdown_snapshot.json").read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -533,8 +534,62 @@ def test_parse_opponents_with_revealed_svg_cards_and_card_backs() -> None:
         ("Bobby", "CALL", ["6d"]),
         ("FaceDown", "FOLD", []),
     ]
-    assert state.as_dict() == parse_game_state(_gambit_snapshot()).as_dict()
+    assert state.post_hand is True and state.showdown is True
+    base_dict = parse_game_state(_gambit_snapshot()).as_dict()
+    state_dict = state.as_dict()
+    assert {k: v for k, v in state_dict.items() if k not in ("post_hand", "showdown")} == {
+        k: v for k, v in base_dict.items() if k not in ("post_hand", "showdown")
+    }
     assert "opponents" not in state.as_dict()
+
+
+def test_parse_gambit_showdown_snapshot_decodes_all_five_opponent_hands() -> None:
+    """Real seat snippets from bot/dom_snapshot.html include folded/winner hands."""
+    snap = _gambit_snapshot(
+        opponents=GAMBIT_SHOWDOWN["opponents"],
+        post_hand_controls=GAMBIT_SHOWDOWN["post_hand_controls"],
+        next_hand=GAMBIT_SHOWDOWN["next_hand"],
+        post_hand_visible=True,
+    )
+    state = parse_game_state(snap, big_blind=2.0)
+    assert state.big_blind == 2.0
+    assert [(o.seat_name, o.status, o.revealed_cards) for o in state.opponents] == [
+        ("Isabel", "FOLD", ["5c", "Ts"]),
+        ("Pierre", "FOLD", ["9h", "Qc"]),
+        ("Nora", "FOLD", ["Ks", "Qd"]),
+        ("Jimmy", "WINNER", ["2c", "Ac"]),
+        ("Luke", "FOLD", ["8c", "7d"]),
+    ]
+    assert state.post_hand is True
+    assert state.showdown is True
+    assert state.next_hand_available is True
+
+
+def test_normalize_and_parse_winner_status() -> None:
+    assert normalize_opponent_status("WINNER") == "WINNER"
+    assert normalize_opponent_status("Won") == "WINNER"
+    state = parse_game_state(_gambit_snapshot(opponents=[
+        {"seat_name": "Jimmy", "status": "WINNER", "card_infos": [_face_info("Qh"), _face_info("8d")]},
+    ]))
+    assert state.opponents[0].status == "WINNER"
+    assert state.opponents[0].revealed_cards == ["Qh", "8d"]
+    assert state.showdown is True and state.post_hand is True
+
+
+def test_post_hand_controls_detect_next_hand_share_review() -> None:
+    snap = _gambit_snapshot(
+        opponents=[],
+        post_hand_controls=[
+            {"text": "Next Hand", "visible": True, "enabled": True},
+            {"text": "Share", "visible": True, "enabled": True},
+            {"text": "Review", "visible": True, "enabled": True},
+        ],
+        next_hand={"found": True, "visible": True, "enabled": True, "text": "Next Hand"},
+    )
+    state = parse_game_state(snap)
+    assert state.post_hand is True and state.showdown is True
+    assert state.next_hand_available is True
+    assert state.is_hero_turn is True  # post-hand detection is independent of turn
 
 
 def test_parse_opponents_never_raises_on_malformed_snapshots() -> None:

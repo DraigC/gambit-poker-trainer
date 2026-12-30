@@ -101,13 +101,22 @@ cd /home/draig/opencode-lab/poker-trainer
   `--live` waits a random 1.5–3.0 s, re-checks the prompt, clicks Rebuy (plus
   `rebuy_confirm` if a confirmation modal appears), logs the incremented
   counter, and enforces a 10 s cooldown before another rebuy.
+- **Showdown / post-hand:** when `Next Hand`, `Share`, or `Review` controls are
+  visible (or revealed opponent cards appear), the bot treats the hand as
+  post-hand even if it is not Hero's turn or Hero folded earlier. It logs
+  `[SHOWDOWN] Revealed hands: Name cards (STATUS) | ...` once per hand,
+  including faded `FOLD` and `WINNER` seats, and feeds every revealed hand into
+  the profiler. `--live` waits a random 1.5–2.8 s, re-checks that `Next Hand`
+  is still present, then clicks it; `--dry-run` logs
+  `[SHOWDOWN] Would click Next Hand (DRY-RUN)` without clicking.
 - **Opponent profiling / auto-archetype:** every poll reads non-hero seats
-  (`seat_name`, action status `FOLD`/`CHECK`/`CALL`/`BET`/`RAISE`/`ALL-IN`, and
-  any visible face-up cards decoded from Gambit SVG faces; card backs and hidden
-  hands simply yield no revealed cards). Showdown reveals are captured on every
-  poll even when it is not Hero's turn or Hero already folded, feeding
-  `(seat_name, revealed_cards, board_cards, seat_action)` into bluff / trap /
-  value tracking. Profiles are keyed by normalised seat name, persisted
+  (`seat_name`, action status `FOLD`/`CHECK`/`CALL`/`BET`/`RAISE`/`ALL-IN`/`WINNER`,
+  and all face-up opponent cards decoded from child Gambit SVG faces, including
+  seats whose card images are `opacity: 0` or rendered as CSS background SVGs;
+  card backs and hidden hands simply yield no revealed cards). Showdown reveals
+  are captured on every poll even when it is not Hero's turn or Hero already
+  folded, feeding `(seat_name, revealed_cards, board_cards, seat_action)` into
+  bluff / trap / value tracking. Profiles are keyed by normalised seat name, persisted
   atomically to `storage/bot_profiles.json`, and track
   `hands_seen`, `vpip_hands`, `pfr_hands`, `bets_raises`, `calls`,
   `folds_to_bet`, `revealed_bluffs`, `revealed_traps`, `revealed_values`, and
@@ -122,7 +131,9 @@ cd /home/draig/opencode-lab/poker-trainer
 - Flags: `--bot-type nit|calling_station|tag|lag|trapper` (default
   `calling_station`), `--opponents N` (default `1`; used as fallback when no
   non-hero seats are parsed — live decisions dynamically count non-folded
-  opponents clamped to `1..5`), `--poll-ms MS` (default
+  opponents clamped to `1..5`), `--big-blind N` (default `2.0` for Gambit
+  $1/$2 tables; used for `stack_bb`, `to_call_bb`, and the `>= 4 bb` /
+  `>= 12 bb` preflop raise-defense thresholds), `--poll-ms MS` (default
   `800`, minimum `50`), `--url`, `--browser-path PATH` (override auto-detected
   Brave), `--auto-rebuy` (default) / `--no-auto-rebuy`, `--max-rebuys N`
   (default `10`; `0` = unlimited), `--auto-profile` (default) /
@@ -145,8 +156,13 @@ Built on `engine.equity.monte_carlo_equity(..., iterations=2500)` +
   (fallback by sizing label), clamped to `[max(1.0, to_call), max(..., 1.5 × pot)]`
   and to Hero's live stack; bets at ≥75% of the stack (or leaving 1–4 bb
   behind) become a clean all-in shove.
-- **Leak guards:** preflop weak offsuit trash folds instead of open-limping;
-  facing a preflop raise (≥4 bb) / 3-bet or all-in (≥12 bb) adds +10% / +18%
+- **Leak guards:** preflop weak offsuit trash (`Q6o`, `T5o`, `J5o`, etc.)
+  folds instead of open-limping; playable hands (`22+`, `A2s+`, `ATo+`,
+  `KTs+`, `KJo+`, `QTs+`, `JTs`, `T9s`, `98s`, `87s`) never fold solely because
+  raw 6-way equity is low — strong/medium hands (`66+`, `ATs+`, `AJo+`, `KQs`,
+  `KQo`, `QJs`, `JTs`) open-raise to `2.5–3 bb`, while small pairs, suited
+  aces/connectors call or iso-raise in unopened/single-limped pots. Facing a
+  preflop raise (≥4 bb) / 3-bet or all-in (≥12 bb) adds +10% / +18%
   required-equity range-tightness penalties and only continues with strong
   hands (pairs, broadways, suited aces/connectors), with premium-only deep
   50–180 bb call-offs; turn/river bets ≥60% pot or all-in add a +12%

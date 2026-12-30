@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import signal
@@ -51,7 +52,9 @@ from engine.profiler import (
 
 DEFAULT_POLL_MS = 800
 MIN_POLL_MS = 50
+DEFAULT_BIG_BLIND = 2.0  # Gambit $1/$2 tables
 HUMAN_DELAY_RANGE = (1.2, 2.8)  # seconds, per the spec
+SHOWDOWN_DELAY_RANGE = (1.5, 2.8)  # seconds before auto-clicking Next Hand
 DEFAULT_MAX_REBUYS = 10
 REBUY_DELAY_RANGE = (1.5, 3.0)  # seconds, per the rebuy spec
 REBUY_COOLDOWN_S = 10.0
@@ -242,6 +245,16 @@ class HudPrinter:
             )
         )
 
+    def showdown(self, hands_text: str) -> None:
+        self.emit(self.paint(f"[SHOWDOWN] Revealed hands: {hands_text}", "cyan", "bold"))
+
+    def showdown_next_hand_dry_run(self) -> None:
+        self.emit(self.paint("[SHOWDOWN] Would click Next Hand (DRY-RUN)", "yellow", "bold"))
+
+    def next_hand_acted(self, hand_id: str = "") -> None:
+        suffix = f" (hand {hand_id})" if hand_id else ""
+        self.emit(self.paint(f"[SHOWDOWN] clicked Next Hand{suffix}", "green", "bold"))
+
 
 # ---------------------------------------------------------------------------
 # Turn guard
@@ -368,6 +381,14 @@ def execute_rebuy(page: Any, selectors: Mapping[str, Any], pointer: HumanPointer
     return True
 
 
+def execute_next_hand(page: Any, selectors: Mapping[str, Any], pointer: HumanPointer) -> bool:
+    """Click the post-hand ``Next Hand`` control. Never raises."""
+    target = _first_actionable(page, str(selectors.get("next_hand") or ""))
+    if target is None:
+        return False
+    return pointer.click(target)
+
+
 def execute_action(
     page: Any,
     decision: Mapping[str, Any],
@@ -480,6 +501,96 @@ class AutoPlayer:
         self._last_hero_cards: tuple[str, ...] | None = None
         self._last_street_idx = -1
         self._last_board_len = 0
+        try:
+            bb = float(getattr(args, "big_blind", DEFAULT_BIG_BLIND))
+        except (TypeError, ValueError):
+            bb = DEFAULT_BIG_BLIND
+        if not math.isfinite(bb) or bb <= 0:
+            bb = DEFAULT_BIG_BLIND
+        self.big_blind = bb
+        self._showdown_log_guard = TurnGuard()
+        self._next_hand_guard = TurnGuard()
+
+    # -- opponent profiling ------------------------------------------------
+    def _parse_state(self, raw: Mapping[str, Any]) -> GameState:
+        return parse_game_state(raw, big_blind=self.big_blind)
+
+    def _format_showdown_hands(self, state: GameState) -> str:
+        parts: list[str] = []
+        for seat in state.opponents:
+            name, status, cards = self._seat_data(seat)
+            if not name or not cards:
+                continue
+            text = f"{name} {' '.join(cards)}"
+            if status:
+                text += f" ({status})"
+            parts.append(text)
+        return " | ".join(parts)
+
+    def _handle_post_hand(self, state: GameState) -> dict[str, Any] | None:
+        """Log showdown reveals once per hand and auto-click Next Hand."""
+        hand_id = self._hand_id_for_state(state)
+        live = bool(self.args.live)
+        revealed = self._format_showdown_hands(state)
+        if revealed and not self._showdown_log_guard.seen(hand_id):
+            self.printer.showdown(revealed)
+            self._showdown_log_guard.mark(hand_id)
+            if getattr(self.args, "json_out", False):
+                self.printer.json_line({
+                    "mode": "live" if live else "dry-run",
+                    "event": "showdown",
+                    "hand_id": hand_id,
+                    "revealed_hands": revealed,
+                })
+
+        if not state.next_hand_available:
+            return None
+        if self._next_hand_guard.seen(hand_id):
+            return {"status": "post_hand_held", "hand_id": hand_id}
+
+        if not live:
+            self.printer.showdown_next_hand_dry_run()
+            self._next_hand_guard.mark(hand_id)
+            if getattr(self.args, "json_out", False):
+                self.printer.json_line({
+                    "mode": "dry-run",
+                    "event": "next_hand",
+                    "hand_id": hand_id,
+                    "clicked": False,
+                })
+            return {"status": "showdown_dry_run", "hand_id": hand_id, "revealed_hands": revealed}
+
+        delay = self.rng.uniform(*SHOWDOWN_DELAY_RANGE)
+        self.printer.status(f"showdown complete; waiting {delay:.2f}s before Next Hand")
+        if not self._sleep(delay):
+            self.printer.info("interrupted during post-hand delay; no Next Hand click performed")
+            return {"status": "interrupted"}
+
+        raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
+        if not isinstance(raw2, dict) or raw2.get("_error"):
+            self.printer.warn("table read failed during post-hand delay; aborting Next Hand click")
+            return {"status": "changed"}
+        state2 = self._parse_state(raw2)
+        if not state2.post_hand or not state2.next_hand_available:
+            self.printer.warn("Next Hand control disappeared during delay; aborting click")
+            return {"status": "changed"}
+
+        assert self.pointer is not None
+        if not execute_next_hand(self.page, self.selectors, self.pointer):
+            self.printer.warn("[SHOWDOWN] could not click Next Hand; retrying next poll")
+            return {"status": "next_hand_click_failed"}
+        self._next_hand_guard.mark(hand_id)
+        self.printer.reset_status()
+        self.printer.next_hand_acted(hand_id)
+        if getattr(self.args, "json_out", False):
+            self.printer.json_line({
+                "mode": "live",
+                "event": "next_hand",
+                "hand_id": hand_id,
+                "clicked": True,
+                "revealed_hands": revealed,
+            })
+        return {"status": "next_hand_acted", "hand_id": hand_id, "revealed_hands": revealed}
 
     # -- opponent profiling ------------------------------------------------
     @staticmethod
@@ -711,8 +822,12 @@ class AutoPlayer:
             return self._handle_rebuy(raw)
         self._rebuy_dry_run_logged = False
 
-        state = parse_game_state(raw)
+        state = self._parse_state(raw)
         self._observe_opponents(state)
+        if state.post_hand:
+            post_result = self._handle_post_hand(state)
+            if post_result is not None:
+                return post_result
         if not state.is_hero_turn:
             self.printer.status(
                 f"waiting for hero turn (indicator={state.turn_indicator_active}, "
@@ -757,7 +872,7 @@ class AutoPlayer:
             return {"status": "interrupted"}
 
         raw2 = browser_mod.extract_snapshot(self.page, self.selectors)
-        state2 = parse_game_state(raw2) if isinstance(raw2, dict) and not raw2.get("_error") else None
+        state2 = self._parse_state(raw2) if isinstance(raw2, dict) and not raw2.get("_error") else None
         if state2 is not None:
             self._observe_opponents(state2)
         if state2 is None or not state2.is_hero_turn or state2.fingerprint != state.fingerprint:
@@ -783,6 +898,9 @@ class AutoPlayer:
         args = self.args
         if not (1 <= int(args.opponents) <= 8):
             self.printer.warn(f"--opponents must be between 1 and 8 (got {args.opponents})")
+            return 2
+        if not math.isfinite(self.big_blind) or self.big_blind <= 0:
+            self.printer.warn(f"--big-blind must be greater than 0 (got {self.big_blind})")
             return 2
         if args.bot_type not in BOT_TYPES:
             self.printer.warn(f"unknown --bot-type {args.bot_type!r}; expected one of {', '.join(BOT_TYPES)}")
@@ -836,6 +954,7 @@ class AutoPlayer:
                             result = {"status": "error"}
                         if bool(args.once) and result.get("status") in (
                             "decided", "acted", "rebuy_dry_run", "rebuy_acted", "rebuy_limit", "rebuy_disabled",
+                            "showdown_dry_run", "next_hand_acted",
                         ):
                             break
                         wait = self.poll_s - (time.monotonic() - cycle_start)
@@ -874,6 +993,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.set_defaults(live=False)
     ap.add_argument("--bot-type", default=DEFAULT_BOT_TYPE, choices=list(BOT_TYPES), help=f"target archetype (default: {DEFAULT_BOT_TYPE})")
     ap.add_argument("--opponents", type=int, default=DEFAULT_OPPONENTS, help="number of opponents at the table (default: 1)")
+    ap.add_argument(
+        "--big-blind", type=float, default=DEFAULT_BIG_BLIND,
+        help=f"big blind size in table chips/dollars for stack/raise math (default: {DEFAULT_BIG_BLIND:g})",
+    )
     ap.add_argument("--poll-ms", type=int, default=DEFAULT_POLL_MS, help=f"poll interval in ms (default: {DEFAULT_POLL_MS})")
     ap.add_argument("--url", default="", help="table URL or local HTML path (default: blank tab, navigate manually)")
     ap.add_argument("--once", action="store_true", help="exit after the first decision is made (useful for scripts and tests)")
@@ -924,6 +1047,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--opponents must be between 1 and 8")
     if args.max_rebuys < 0:
         ap.error("--max-rebuys must be 0 (unlimited) or greater")
+    if not math.isfinite(args.big_blind) or args.big_blind <= 0:
+        ap.error("--big-blind must be greater than 0")
     if args.poll_ms < MIN_POLL_MS:
         args.poll_ms = MIN_POLL_MS
     return AutoPlayer(args).run()

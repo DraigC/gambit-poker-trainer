@@ -70,6 +70,7 @@ def expected_decision(hero, board, pot, to_call, buttons, *, bot="calling_statio
         hero_cards=list(hero), board_cards=list(board), pot=float(pot), to_call=float(to_call),
         available_buttons=list(buttons), turn_indicator_active=True, is_hero_turn=True,
         street=street_for_board(board), fingerprint=turn_fingerprint(hero, board, pot, to_call), issues=[],
+        big_blind=2.0,
     )
     return decide(state, bot_type=bot, opponents=1, iterations=DEFAULT_ITERATIONS, rng=random.Random(seed))
 
@@ -352,6 +353,49 @@ def test_browser_extracts_opponent_seats_and_revealed_svg_cards() -> None:
         browser.close()
 
 
+def test_extracts_hidden_opacity_zero_svg_cards_from_five_showdown_seats() -> None:
+    """Seat snippets from bot/dom_snapshot.html: SVG imgs are opacity:0."""
+    fixture = json.loads(
+        (PROJECT_ROOT / "tests" / "fixtures" / "gambit_showdown_snapshot.json").read_text(encoding="utf-8")
+    )
+    seats_html = []
+    for idx, seat in enumerate(fixture["opponents"], start=2):
+        cards = "".join(
+            f'<div style="width:54px;height:71px"><img src="{info["attrs"]["src"]}" '
+            'style="opacity:0;display:block;visibility:visible" alt=""></div>'
+            for info in seat["card_infos"]
+        )
+        seats_html.append(
+            f'<div class="seat">'
+            f'<div data-testid="seat-stack">200</div>'
+            f'<div>{seat["seat_name"]}</div>'
+            f'<div>{seat["status"]}</div>'
+            f'<div data-testid="opponent-cards-{idx}">{cards}</div>'
+            f'</div>'
+        )
+    controls = "".join(
+        f'<div tabindex="0"><div>{label}</div></div>' for label in ("Next Hand", "Share", "Review")
+    )
+    html = "<!doctype html><html><body>" + "".join(seats_html) + controls + "</body></html>"
+    selectors = browser_mod.load_selectors()
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1200, "height": 900})
+        page.set_content(html, wait_until="domcontentloaded")
+        snap = browser_mod.extract_snapshot(page, selectors)
+        state = parse_game_state(snap)
+        assert [(o.seat_name, o.status, o.revealed_cards) for o in state.opponents] == [
+            ("Isabel", "FOLD", ["5c", "Ts"]),
+            ("Pierre", "FOLD", ["9h", "Qc"]),
+            ("Nora", "FOLD", ["Ks", "Qd"]),
+            ("Jimmy", "WINNER", ["2c", "Ac"]),
+            ("Luke", "FOLD", ["8c", "7d"]),
+        ]
+        assert state.post_hand is True and state.showdown is True
+        assert state.next_hand_available is True
+        browser.close()
+
+
 def test_mock_table_renders_opponent_seats_and_revealed_cards(mock_server: MockGambitServer) -> None:
     selectors = browser_mod.load_selectors()
     with sync_playwright() as p:
@@ -396,7 +440,7 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
     assert exp["exploit"]["action"] == "Value Bet 50%–60% Pot"
 
     hud = (
-        f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Stack: 1000 bb | SPR: 10.0 | "
+        f"[FLOP] Hero: Ah Kd | Board: Qs Jh 2c | Stack: 500 bb | SPR: 10.0 | "
         f"Eq: {exp['equity_pct']:.1f}% vs Req: {exp['required_equity_pct']:.1f}% | "
         "Action: RAISE 55.0 (DRY-RUN)"
     )
@@ -416,7 +460,8 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
     assert dec["iterations"] == 2500
     assert st == {
         "hero_cards": ["Ah", "Kd"], "board_cards": ["Qs", "Jh", "2c"], "pot": 100.0, "to_call": 50.0,
-        "hero_stack": 1000.0,
+        "hero_stack": 1000.0, "big_blind": 2.0,
+        "post_hand": False, "showdown": False, "next_hand_available": False,
         "available_buttons": ["fold", "call", "raise"], "turn_indicator_active": True, "is_hero_turn": True,
         "street": "Flop", "fingerprint": exp["fingerprint"], "issues": [], "valid": True,
     }
@@ -425,6 +470,33 @@ def test_dry_run_reads_table_computes_exact_action_and_never_clicks(mock_server:
     assert "[live]" not in out and "clicked" not in out
     assert mock_server.snapshot_actions() == []
     assert "auto-player finished; browser closed" in out
+
+
+def test_showdown_dry_run_logs_all_revealed_hands_and_would_click_next_hand(
+    mock_server: MockGambitServer, tmp_path: Path
+) -> None:
+    mock_server.reset()
+    res = run_bot(
+        "--dry-run", "--once", "--url", mock_server.url("showdown"),
+        "--json", "--poll-ms", "100", profile_dir=profile(tmp_path),
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "Traceback" not in out
+    assert "[SHOWDOWN] Revealed hands:" in out
+    for expected in (
+        "Isabel 5c Ts (FOLD)",
+        "Pierre 9h Qc (FOLD)",
+        "Nora Ks Qd (FOLD)",
+        "Jimmy 2c Ac (WINNER)",
+        "Luke 8c 7d (FOLD)",
+    ):
+        assert expected in out, (expected, out)
+    assert "[SHOWDOWN] Would click Next Hand (DRY-RUN)" in out
+    assert mock_server.snapshot_actions() == []
+    records = parse_json_lines(out)
+    assert any(r.get("event") == "showdown" for r in records)
+    assert any(r.get("event") == "next_hand" and r.get("clicked") is False for r in records)
 
 
 def test_dry_run_learned_profile_overrides_static_bot_type(
@@ -616,8 +688,8 @@ def test_live_advances_flop_turn_river_fold_with_human_delay(mock_server: MockGa
     assert "Action: CHECK (LIVE)" in out
     assert "Action: FOLD (LIVE)" in out
     assert "[FLOP] Hero: Ah Kd | Board: Qs Jh 2c" in out
-    assert "[TURN] Hero: Ah Kd | Board: Qs Jh 2c 9d | Stack: 1000 bb | SPR: 2.6 | Eq: " in out
-    assert "[RIVER] Hero: 7c 2d | Board: As Ks Qh 9d 4c | Stack: 1000 bb | SPR: 4.0 | Eq: " in out
+    assert "[TURN] Hero: Ah Kd | Board: Qs Jh 2c 9d | Stack: 500 bb | SPR: 2.6 | Eq: " in out
+    assert "[RIVER] Hero: 7c 2d | Board: As Ks Qh 9d 4c | Stack: 500 bb | SPR: 4.0 | Eq: " in out
     assert out.count("[live] clicked") == 4
     # calling_station never bluffs; the river check carries the free-check note
     assert "free check kept (never fold when check is free)" in out
@@ -658,7 +730,7 @@ def test_live_mixed_card_notations_and_noisy_amount_labels(mock_server: MockGamb
     exp = expected_decision(["As", "Th"], ["Qs", "Jh", "2c"], 1250.5, 100, ["fold", "call", "raise"])
     assert exp["tier"] == "strong" and exp["action"] == "raise"
     assert exp["amount"] == round(1250.5 * 0.55, 1) == 687.8
-    assert f"Hero: As Th | Board: Qs Jh 2c | Stack: 1000 bb | SPR: 0.8 | Eq: {exp['equity_pct']:.1f}% vs Req: 7.4% | Action: RAISE 687.8 (LIVE)" in out
+    assert f"Hero: As Th | Board: Qs Jh 2c | Stack: 500 bb | SPR: 0.8 | Eq: {exp['equity_pct']:.1f}% vs Req: 7.4% | Action: RAISE 687.8 (LIVE)" in out
     rec = parse_json_lines(out)[0]
     assert rec["state"]["hero_cards"] == ["As", "Th"]
     assert rec["state"]["board_cards"] == ["Qs", "Jh", "2c"]
@@ -704,6 +776,22 @@ def test_live_refuses_to_act_when_only_fold_exists_on_a_free_check(mock_server: 
     assert "free check but no check button present; refusing to fold" in out
     assert "[live] clicked" not in out
     assert mock_server.snapshot_actions() == []
+
+
+def test_showdown_live_clicks_next_hand_once_after_delay(mock_server: MockGambitServer, tmp_path: Path) -> None:
+    mock_server.reset()
+    res = run_bot(
+        "--live", "--once", "--url", mock_server.url("showdown"),
+        "--poll-ms", "100", "--seed", "7", profile_dir=profile(tmp_path),
+    )
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "Traceback" not in out
+    assert "[SHOWDOWN] Revealed hands:" in out
+    assert "Jimmy 2c Ac (WINNER)" in out
+    assert "[SHOWDOWN] clicked Next Hand" in out
+    actions = mock_server.snapshot_actions()
+    assert [a["action"] for a in actions] == ["next-hand"]
 
 
 def test_live_waits_when_turn_indicator_is_inactive(mock_server: MockGambitServer, tmp_path: Path) -> None:

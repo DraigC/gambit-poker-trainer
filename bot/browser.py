@@ -56,6 +56,9 @@ REQUIRED_SELECTOR_KEYS = (
     "rebuy_confirm",
     "hero_stack",
     "opponent_seats",
+    "opponent_cards",
+    "next_hand",
+    "post_hand_controls",
 )
 
 # Minimal built-in copy used only if bot/selectors.json is missing or corrupt.
@@ -77,6 +80,9 @@ _BUILTIN_SELECTORS: dict[str, Any] = {
     "rebuy_confirm": "button:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), div[tabindex='0']:has(:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\")), [role='button']:text-matches(\"^(?:Confirm|Yes|OK|Continue|Confirm Rebuy|Confirm Buy In)[ ]*$\", \"i\"), [data-testid='rebuy-confirm'], [data-testid='btn-rebuy-confirm'], button.rebuy-confirm, button[data-action='rebuy-confirm']",
     "hero_stack": "[data-testid='hero-stack'], [data-testid='hero-stack-amount'], [data-testid='hero-seat-block'] [data-testid='seat-stack'], .hero-stack, .hero .stack, [data-stack='hero']",
     "opponent_seats": "[data-testid='opponent-seat'], [data-testid='seat-block']:not([data-testid='hero-seat-block']), .seat.villain, .opponent-seat, [data-seat]:not([data-seat='hero'])",
+    "opponent_cards": "[data-testid^='opponent-cards-'] img[src^='data:image/svg+xml'], [data-testid='opponent-cards'] img[src^='data:image/svg+xml'], .opponent-hand img[src^='data:image/svg+xml'], .opponent-hand .card, .seat.villain .card",
+    "next_hand": "div[tabindex='0']:has(:text-matches(\"^Next Hand$\")), button:text-matches(\"^Next Hand$\", \"i\"), [data-testid='btn-next-hand'], [data-testid='next-hand'], button.next-hand, [data-action='next-hand']",
+    "post_hand_controls": "div[tabindex='0']:has(:text-matches(\"^(?:Next Hand|Share|Review)$\")), button:text-matches(\"^(?:Next Hand|Share|Review)$\", \"i\"), [data-testid='post-hand'] [tabindex='0'], [data-testid='post-hand'] button, .post-hand button, .post-hand [tabindex='0']",
     "hero_cards_container": "[data-testid='hero-cards-press'], [data-testid='hero-cards'], .hero-cards, .hero-hand, [data-zone='hero']",
     "board_cards_container": "[data-testid='board-cards'], .board-cards, .community-cards, [data-zone='board']",
     "card_attributes": ["data-card", "data-value", "data-cards", "data-rank", "data-suit", "aria-label", "alt", "title", "src"],
@@ -99,6 +105,9 @@ _EXTRACT_JS = r"""
     rebuy_confirm: {found: false, visible: false, enabled: false, text: ""},
     rebuy_prompt_visible: false, rebuy_available: false,
     opponents: [],
+    post_hand_controls: [],
+    post_hand_visible: false,
+    next_hand: {found: false, visible: false, enabled: false, text: ""},
     visible_buttons: []
   };
   const safeAll = (selector) => {
@@ -287,10 +296,11 @@ _EXTRACT_JS = r"""
       FOLD: "FOLD", FOLDS: "FOLD", FOLDED: "FOLD",
       CHECK: "CHECK", CHECKS: "CHECK", CHECKED: "CHECK",
       CALL: "CALL", CALLS: "CALL", CALLED: "CALL",
-      BET: "BET", BETS: "BET", RAISE: "RAISE", RAISES: "RAISE"
+      BET: "BET", BETS: "BET", RAISE: "RAISE", RAISES: "RAISE",
+      WINNER: "WINNER", WINNERS: "WINNER", WON: "WINNER"
     };
     if (aliases[s]) return aliases[s];
-    const m = s.match(/^(FOLD|CHECK|CALL|BET|RAISE|ALL[\s_-]?IN)(?:$|[^A-Z])/);
+    const m = s.match(/^(FOLD|CHECK|CALL|BET|RAISE|WINNER|ALL[\s_-]?IN)(?:$|[^A-Z])/);
     if (!m) return "";
     const token = m[1].replace(/[\s_]+/g, "-");
     if (token === "ALLIN" || token === "ALL-IN") return "ALL-IN";
@@ -333,15 +343,50 @@ _EXTRACT_JS = r"""
       }
     }
     // Revealed face-up cards are unlabelled SVG data URIs; card backs are PNGs
-    // and are intentionally ignored.  `.card`/data-card is a generic fallback
-    // for fixtures/tests that render card divs instead of SVG images.
+    // and are intentionally ignored.  Gambit renders the actual face as a CSS
+    // background-image and keeps a transparent/opacity:0 <img> copy in the
+    // seat wrapper, so scan child SVG images even when computed opacity is 0
+    // and fall back to SVG background-image nodes.  Folded/winner seats are
+    // faded but still contain the same markup.  `.card`/data-card is a
+    // generic fallback for fixtures/tests that render card divs instead.
     const cardInfosOut = [];
+    const seenSources = new Set();
     const seenCards = new Set();
-    for (const img of withinAll(root, "img[src^='data:image/svg+xml']")) {
-      if (!isVisible(img) || seenCards.has(img)) continue;
-      seenCards.add(img);
-      cardInfosOut.push(collectInfo(img));
+    const addSvgCard = (src, info) => {
+      if (!src || seenSources.has(src) || cardInfosOut.length >= 4) return;
+      seenSources.add(src);
+      cardInfosOut.push(info);
+    };
+    const cardScopes = withinAll(root, "[data-testid^='opponent-cards'], [data-testid='opponent-cards'], .opponent-hand");
+    if (!cardScopes.length) cardScopes.push(root);
+    for (const scope of cardScopes) {
+      for (const img of withinAll(scope, "img[src^='data:image/svg+xml']")) {
+        const src = img.getAttribute("src") || "";
+        if (!src) continue;
+        addSvgCard(src, collectInfo(img));
+      }
+    }
+    for (const scope of cardScopes) {
       if (cardInfosOut.length >= 4) break;
+      for (const el of withinAll(scope, "*")) {
+        if (cardInfosOut.length >= 4) break;
+        let bg = "";
+        try { bg = window.getComputedStyle(el).backgroundImage || ""; } catch (e) { bg = ""; }
+        if (bg.indexOf("data:image/svg+xml") < 0) continue;
+        let uri = "";
+        const quoted = bg.match(/url\(["'](data:image\/svg\+xml[^"']+)["']\)/);
+        if (quoted) uri = quoted[1];
+        else {
+          const bare = bg.match(/url\((data:image\/svg\+xml[^)]+)\)/);
+          if (bare) uri = bare[1];
+        }
+        if (!uri) continue;
+        addSvgCard(uri, {
+          text: "",
+          attrs: {src: uri.slice(0, 200000)},
+          classes: Array.from(el.classList || []).slice(0, 24)
+        });
+      }
     }
     if (!cardInfosOut.length) {
       for (const el of withinAll(root, ".card, [data-card]")) {
@@ -392,6 +437,27 @@ _EXTRACT_JS = r"""
       let root = stackEl.parentElement;
       let chosen = null;
       for (let depth = 0; root && root !== document.body && depth < 6; depth++, root = root.parentElement) {
+        if (root.closest && root.closest("[data-testid='hero-seat-block']")) break;
+        let stackCount = 0;
+        try { stackCount = root.querySelectorAll("[data-testid='seat-stack']").length; } catch (e) { stackCount = 0; }
+        if (stackCount > 1) break;
+        const rec = readOpponentSeat(root, "heuristic");
+        if (rec && rec.seat_name) {
+          chosen = root;
+          if (rec.status) break;
+        } else if (chosen) {
+          break;
+        }
+      }
+      if (chosen) addSeat(chosen, "heuristic");
+    }
+
+    // 3. Fallback for seat wrappers that expose an opponent-cards-* container
+    // without a seat-stack data-testid (or where the stack selector moved).
+    for (const cardBox of safeAll("[data-testid^='opponent-cards-']")) {
+      let root = cardBox.parentElement;
+      let chosen = null;
+      for (let depth = 0; root && root !== document.body && depth < 4; depth++, root = root.parentElement) {
         if (root.closest && root.closest("[data-testid='hero-seat-block']")) break;
         let stackCount = 0;
         try { stackCount = root.querySelectorAll("[data-testid='seat-stack']").length; } catch (e) { stackCount = 0; }
@@ -505,6 +571,50 @@ _EXTRACT_JS = r"""
 
     // -- non-hero seats + revealed face-up cards ---------------------------
     out.opponents = collectOpponents(sel.opponent_seats);
+
+    // -- post-hand controls (Next Hand / Share / Review) -------------------
+    const postHandRe = /^(?:next hand|share|review)$/i;
+    const postControls = [];
+    const seenPost = new Set();
+    let nextHandEl = null;
+    const collectPostControl = (el) => {
+      if (!el || seenPost.has(el) || !isVisible(el)) return;
+      const t = textOf(el);
+      if (!t || !postHandRe.test(t)) return;
+      seenPost.add(el);
+      postControls.push({
+        text: t,
+        visible: true,
+        enabled: isEnabled(el),
+        tag: el.tagName,
+        classes: Array.from(el.classList || []).join(" ").slice(0, 120)
+      });
+      if (!nextHandEl && /^next hand$/i.test(t)) nextHandEl = el;
+    };
+    for (const el of safeAll('button, [role="button"], div[tabindex="0"], span[tabindex="0"]')) {
+      collectPostControl(el);
+    }
+    for (const el of safeAll(sel.post_hand_controls)) {
+      collectPostControl(el);
+    }
+    for (const el of safeAll(sel.next_hand)) {
+      if (!isVisible(el)) continue;
+      const t = textOf(el);
+      if (t && /^next hand$/i.test(t)) {
+        if (!nextHandEl) nextHandEl = el;
+        collectPostControl(el);
+      }
+    }
+    out.post_hand_controls = postControls;
+    out.post_hand_visible = postControls.length > 0;
+    if (nextHandEl) {
+      out.next_hand = {
+        found: true,
+        visible: isVisible(nextHandEl),
+        enabled: isEnabled(nextHandEl),
+        text: textOf(nextHandEl)
+      };
+    }
 
     const actionSelectors = {fold: sel.btn_fold, check: sel.btn_check, call: sel.btn_call, raise: sel.btn_raise};
     for (const key of Object.keys(actionSelectors)) {

@@ -36,6 +36,7 @@ SELECTORS = {
     "btn_raise": "#raise",
     "raise_input": "#amount",
     "raise_confirm": "#confirm",
+    "next_hand": "#next-hand",
 }
 REBUY_SELECTORS = dict(SELECTORS, btn_rebuy="#rebuy", rebuy_confirm="#rebuy-confirm")
 
@@ -613,6 +614,30 @@ def _player_snapshot(opponents, *, hero=("Ah", "Kd"), board=("Qs", "Jh", "2c"),
     }
 
 
+def _showdown_snapshot() -> dict:
+    snap = _player_snapshot(
+        [
+            ("Isabel", "FOLD", ["5c", "Ts"]),
+            ("Pierre", "FOLD", ["9h", "Qc"]),
+            ("Nora", "FOLD", ["Ks", "Qd"]),
+            ("Jimmy", "WINNER", ["2c", "Ac"]),
+            ("Luke", "FOLD", ["8c", "7d"]),
+        ],
+        hero=("4s", "5d"),
+        board=("As", "3s", "Ah"),
+        pot=22, to_call=0, buttons=(), turn=False,
+        street_text="Showdown",
+    )
+    snap["post_hand_controls"] = [
+        {"text": "Next Hand", "visible": True, "enabled": True},
+        {"text": "Share", "visible": True, "enabled": True},
+        {"text": "Review", "visible": True, "enabled": True},
+    ]
+    snap["next_hand"] = {"found": True, "visible": True, "enabled": True, "text": "Next Hand"}
+    snap["post_hand_visible"] = True
+    return snap
+
+
 def _seed_profile(profiler: BotProfiler, seat: str, hands: int, **hand_kwargs) -> None:
     for _ in range(hands):
         profiler.record_hand(seat, save=False, **hand_kwargs)
@@ -852,4 +877,82 @@ def test_autoplayer_captures_showdown_after_hero_folded_with_hidden_cards(tmp_pa
     assert p["hands_seen"] == 1
     assert p["revealed_hands_count"] == 1 and p["revealed_bluffs"] == 1
     assert player._hand_seq == 1
+
+
+def test_autoplayer_showdown_logs_all_hands_and_clicks_next_hand(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    stream = io.StringIO()
+    snap = _showdown_snapshot()
+    player = _profile_player(
+        ["--live", "--profiles-path", str(path)], stream, profiler, monkeypatch, snap,
+    )
+    next_btn = FakeLocator("next-hand", box=(10, 20, 100, 40))
+    player.page = FakePage({"#next-hand": [next_btn]})
+    player.pointer = HumanPointer(player.page, random.Random(1))
+    player._sleep = lambda seconds: True  # type: ignore[method-assign]
+
+    result = player._cycle()
+    assert result["status"] == "next_hand_acted"
+    out = stream.getvalue()
+    assert out.count("[SHOWDOWN] Revealed hands:") == 1
+    for expected in (
+        "Isabel 5c Ts (FOLD)",
+        "Pierre 9h Qc (FOLD)",
+        "Nora Ks Qd (FOLD)",
+        "Jimmy 2c Ac (WINNER)",
+        "Luke 8c 7d (FOLD)",
+    ):
+        assert expected in out
+    assert "[SHOWDOWN] clicked Next Hand" in out
+    assert len(player.page.mouse.clicks) == 1
+    # Every revealed opponent hand reached the persistent profiler.
+    reloaded = BotProfiler(path)
+    for name in ("Isabel", "Pierre", "Nora", "Jimmy", "Luke"):
+        stats = reloaded.get(name)
+        assert stats["revealed_hands_count"] == 1, (name, stats)
+
+    # A repeated poll of the same showdown logs/prints only once and holds.
+    result2 = player._cycle()
+    assert result2["status"] == "post_hand_held"
+    assert stream.getvalue().count("[SHOWDOWN] Revealed hands:") == 1
+    assert len(player.page.mouse.clicks) == 1
+
+
+def test_autoplayer_showdown_dry_run_logs_next_hand_without_clicking(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "profiles.json"
+    profiler = BotProfiler(path)
+    stream = io.StringIO()
+    snap = _showdown_snapshot()
+    player = _profile_player(
+        ["--dry-run", "--profiles-path", str(path)], stream, profiler, monkeypatch, snap,
+    )
+    next_btn = FakeLocator("next-hand", box=(10, 20, 100, 40))
+    player.page = FakePage({"#next-hand": [next_btn]})
+    player.pointer = HumanPointer(player.page, random.Random(1))
+
+    result = player._cycle()
+    assert result["status"] == "showdown_dry_run"
+    out = stream.getvalue()
+    assert "[SHOWDOWN] Revealed hands: Isabel 5c Ts (FOLD)" in out
+    assert "Jimmy 2c Ac (WINNER)" in out
+    assert "[SHOWDOWN] Would click Next Hand (DRY-RUN)" in out
+    assert player.page.mouse.clicks == []
+    assert next_btn.scrolled is False
+
+
+def test_big_blind_flag_defaults_to_two_and_threads_into_stack_bb(monkeypatch) -> None:
+    args = build_parser().parse_args([])
+    assert args.big_blind == 2.0
+    args = build_parser().parse_args(["--big-blind", "5"])
+    assert args.big_blind == 5.0
+    player = AutoPlayer(
+        args, selectors=SELECTORS, printer=HudPrinter(color=False, stream=io.StringIO()),
+        rng=random.Random(1),
+    )
+    snap = _player_snapshot([("Wendy", "CALL", [])])
+    # hero_stack extraction is via snapshot selectors in the browser shim; use parser directly.
+    state = player._parse_state({**snap, "hero_stack": 100.0})
+    assert state.big_blind == 5.0
+    assert state.stack_bb == 20.0
 
